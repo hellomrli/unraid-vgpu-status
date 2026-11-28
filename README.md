@@ -1,0 +1,43 @@
+# Unraid GPU / vGPU 状态
+
+在 Unraid 的 **Dashboard** 上查看每张物理显卡，以及哪些虚拟机正在使用 NVIDIA vGPU。点击 **查看完整 vGPU 详情**，或进入 **Tools → GPU / vGPU 状态**，可以查看每个实例的配置与负载。插件只读，可与 [GPU Statistics](https://github.com/thor2002ro/gpustat-unraid) 并存，不需要安装原插件。
+
+## 安装
+
+适用于 Unraid 6.12 及以上。**不需要原版 GPU Statistics**：可以先卸载原版，也可以让两个面板并存；请保留宿主机驱动和用于 NVIDIA vGPU 的 vGPU Manager。这个插件侧重虚拟化分配，并不替代原版的所有 AMD / Intel 专用指标。
+
+在 **Plugins → Install Plugin** 粘贴以下地址并点击 **Install**：
+
+```text
+https://github.com/hellomrli/unraid-vgpu-status/releases/latest/download/vgpu-status.plg
+```
+
+刷新 **Dashboard** 即可看到 **GPU / vGPU 状态**。若面板被隐藏，可在内容管理器中启用。后续在 Plugins 页面检查更新；如果之前装过没有更新源的本地版本，手动安装上面的公开版一次即可。
+
+离线安装：从 [Releases](https://github.com/hellomrli/unraid-vgpu-status/releases) 下载同一版本的 `vgpu-status.plg` 和 `vgpu-status.plg.sha256`。在下载目录执行 `sha256sum -c vgpu-status.plg.sha256`，将 `.plg` 复制到 Unraid 的 `/tmp/vgpu-status.plg`，然后执行 `plugin install /tmp/vgpu-status.plg`。安装包已内嵌运行文件，不需要在 Unraid 上安装 Python。卸载用 **Plugins → Remove** 或 `plugin remove vgpu-status.plg`，不会改变驱动或虚拟机配置。
+
+## 能看到什么
+
+| 数据源 | 显示内容 |
+| --- | --- |
+| `nvidia-smi --query-gpu` | 按 PCI 地址匹配物理卡，显示型号、驱动版本、GPU 利用率、已用 / 总显存、温度和功耗。 |
+| `nvidia-smi vgpu -q` | 每卡活跃 vGPU 数；每实例的虚拟机、vGPU 配置与类型 ID、实例 ID / UUID、已用 / 分配帧缓冲、GPU / 显存带宽 / 编码 / 解码利用率、客户机驱动和授权状态。 |
+| Linux PCI / mdev sysfs | AMD、Intel 等设备的 PCI 身份和驱动；按内核实际暴露的属性显示物理指标。列出已创建的 mdev、父 PCI、各配置当前可创建数，以及 SR-IOV 的已启用 / 总 VF 数、每个 VF 的 PCI 地址与驱动。 |
+| 运行中虚拟机的 libvirt XML（可选） | 按 domain UUID、mdev UUID 或直通 VF 的宿主 PCI 地址匹配虚拟机；不按列表顺序或相似名称猜测。 |
+
+**三种数字不是一回事：**“活跃 vGPU”来自 NVIDIA 宿主驱动；“已创建 mdev”表示内核中存在的设备，不保证客户机正在使用它；“当前可创建”是特定父设备、特定配置在采样时的可用数。共享同一显存和硬件资源的配置不能相加。VF 也不等于活跃 vGPU。
+
+## 前提与排查
+
+- 完整的 NVIDIA 实例指标要求宿主机已安装与硬件匹配的 **NVIDIA vGPU Manager**。先在 **Unraid 宿主机**（不是虚拟机或容器）运行 `nvidia-smi` 和 `nvidia-smi vgpu -q`。普通 NVIDIA 驱动通常只能提供物理卡指标；整卡绑定 `vfio-pci` 后宿主机也可能读不到运行指标。
+- `0` 是驱动明确报告的数值；`—` 表示没有取得该字段，不代表零负载或没有实例。不同驱动、客户机状态与虚拟化方式提供的字段不同。没有 `mdev_supported_types` 的新式 VFIO 驱动不会显示 mdev 类型表，但仍可显示 NVIDIA 的 vGPU 报告。
+- mdev 与 VF 来自 `/sys/bus/mdev/devices/` 和 `/sys/bus/pci/devices/`；名称匹配只读取 `/run/libvirt/qemu/*.xml` 中的运行状态，libvirt 不可用不影响其余指标。AMD / Intel 不依赖额外工具，也不保证提供 NVIDIA 式的每实例利用率。
+- 页面默认每 10 秒刷新，标签页隐藏时暂停轮询。多个页面可复用 `/run/vgpu-status/` 中 5 秒内的快照；不会持续写启动盘，也没有后台采集进程。需要排查时，可执行 `php /usr/local/emhttp/plugins/vgpu-status/status.php` 查看采集的 JSON。
+
+## 从源码构建
+
+在开发机上运行 `python3 scripts/build.py` 生成 `dist/vgpu-status.plg`。`plugin/` 包含 WebGUI 页面、PHP 采集器和静态资源。清单使用 Unraid 原生 `FILE` / `INLINE` 机制，并包含各文件的校验值。
+
+`main` 分支和拉取请求在 GitHub Actions 上从源码重新构建并校验安装包。维护者发布时，更新 `scripts/build.py` 中的 `VERSION` 与变更说明，重建并提交 `dist/vgpu-status.plg` 后推送同版本的 `v<版本>` 标签。标签构建通过后，Actions 会将该次云构建的 `.plg` 和 SHA-256 文件一起发布到 GitHub Releases；版本不匹配不会发布。
+
+仪表盘接入方式参考 [thor2002ro/gpustat-unraid](https://github.com/thor2002ro/gpustat-unraid)；vGPU 字段参考 [NVIDIA vGPU User Guide：使用 nvidia-smi 查看实例详情](https://docs.nvidia.com/vgpu/15.0/grid-vgpu-user-guide/index.html#get-vgpu-details-nvidia-smi)。本插件不提供驱动、授权或 vGPU 创建 / 修改功能。

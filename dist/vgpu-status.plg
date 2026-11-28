@@ -1,0 +1,690 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PLUGIN name="vgpu-status" author="hellomrli" version="2026.11.29.1" min="6.12.0" icon="icon-hardware" launch="Tools/VgpuOverview" support="https://github.com/hellomrli/unraid-vgpu-status/issues" pluginURL="https://github.com/hellomrli/unraid-vgpu-status/releases/latest/download/vgpu-status.plg">
+<CHANGES>
+### 2026.11.29.1
+- 首次公开发布：支持从 GitHub Releases 安装和检查更新。
+- 独立显示物理 GPU、NVIDIA vGPU 实例，以及 mdev 和 SR-IOV 的虚拟机分配。
+</CHANGES>
+<FILE Run="/bin/sh"><INLINE><![CDATA[set -eu
+install -d -m 0755 /usr/local/emhttp/plugins/vgpu-status /usr/local/emhttp/plugins/vgpu-status/lib
+install -d -m 0700 /run/vgpu-status
+]]></INLINE></FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/README.md" Mode="0644">
+<SHA256>fb28b93d61ba1403a275c7471e127be168db25daa78c182ffc06f4d15de117f4</SHA256>
+<MD5>b5955d46bba954382c93a9b7b4d2f8ed</MD5>
+<INLINE><![CDATA[**GPU / vGPU 状态**
+
+在 Dashboard 查看物理显卡和活跃 vGPU，在 Tools 中查看每个实例的虚拟机、显存、利用率，以及 mdev 和 SR-IOV 分配情况。只读取宿主机状态，不修改驱动或虚拟机配置。
+]]></INLINE>
+</FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/VgpuDashboard.page" Mode="0644">
+<SHA256>dade24037a5a55100d1dde7f86293ac5b39b31718d40dc96332d081aef5fad53</SHA256>
+<MD5>dedc81d480249041626ba0fdf0051902</MD5>
+<INLINE><![CDATA[Menu="Dashboard:0"
+---
+<?php
+$mytiles['vgpu-status']['column2'] = <<<HTML
+<tbody id="tblVgpuStatus" title="GPU / vGPU 状态">
+<tr><td><i class="icon-hardware f32"></i><div class="section">GPU / vGPU 状态</div>
+<a href="/Tools/VgpuOverview" title="查看 vGPU 详情"><i class="fa fa-fw fa-list control"></i></a></td></tr>
+<tr><td><div class="vgs" data-vgs-view="dashboard">正在读取 GPU 状态…</div></td></tr>
+</tbody>
+HTML;
+?>
+<link rel="stylesheet" href="/plugins/vgpu-status/status.css">
+<script src="/plugins/vgpu-status/status.js" defer></script>
+]]></INLINE>
+</FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/VgpuOverview.page" Mode="0644">
+<SHA256>26c818f38fa6c711f3eb6ab42b07f50c51d3a9c26d28de1e25c2fb5845ec84fc</SHA256>
+<MD5>69a41ae30d357910458f82f2bcced8a2</MD5>
+<INLINE><![CDATA[Menu="UNRAID-OS"
+Title="GPU / vGPU 状态"
+Icon="icon-hardware"
+Tag="microchip"
+---
+<link rel="stylesheet" href="/plugins/vgpu-status/status.css">
+<div class="vgs" data-vgs-view="detail">正在读取 GPU 状态…</div>
+<script src="/plugins/vgpu-status/status.js" defer></script>
+]]></INLINE>
+</FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/lib/Inventory.php" Mode="0644">
+<SHA256>b8acbb9369e496baf1ef3ac58865aa2a6fcfe1cf442f1c8b335915ba858f63c4</SHA256>
+<MD5>621c0379d9e7bf2006c61301504a66dc</MD5>
+<INLINE><![CDATA[<?php
+declare(strict_types=1);
+
+namespace VgpuStatus;
+
+require_once __DIR__ . '/Nvidia.php';
+
+function readAttribute(string $path): ?string
+{
+    $value = @file_get_contents($path);
+    return $value === false ? null : reportedText($value);
+}
+
+function linkName(string $path): ?string
+{
+    $target = @readlink($path);
+    return $target === false ? null : basename($target);
+}
+
+function newCard(string $pci, string $vendor, ?string $name = null): array
+{
+    return [
+        'pci' => $pci, 'vendor' => $vendor, 'name' => $name ?? $vendor, 'driver' => null, 'driverVersion' => null,
+        'gpu' => null, 'memUsed' => null, 'memTotal' => null, 'temperature' => null, 'power' => null,
+        'vgpu' => null, 'mdevs' => [], 'profiles' => [], 'vfs' => [], 'vfEnabled' => null, 'vfTotal' => null,
+    ];
+}
+
+function scaledAttribute(string $path, int $divisor): ?float
+{
+    $value = metric(readAttribute($path));
+    return $value === null ? null : round($value / $divisor, 2);
+}
+
+function pciInventory(string $sys, string $udev): array
+{
+    $cards = [];
+    $parents = [];
+    $vendors = ['0x10de' => 'NVIDIA', '0x1002' => 'AMD', '0x8086' => 'Intel'];
+    foreach (glob("$sys/bus/pci/devices/*:*") ?: [] as $device) {
+        $class = substr(readAttribute("$device/class") ?? '', 0, 4);
+        if (!in_array($class, ['0x03', '0x12'], true) || is_link("$device/physfn")) {
+            continue;
+        }
+        $pci = pciAddress(basename($device));
+        $vendorId = readAttribute("$device/vendor") ?? '';
+        if ($pci === null || ($class === '0x12' && $vendorId !== '0x10de')) {
+            continue;
+        }
+        $vendor = $vendors[$vendorId] ?? 'PCI GPU';
+        $deviceId = readAttribute("$device/device");
+        $record = @file_get_contents("$udev/+pci:$pci");
+        $model = $record && preg_match('/^E:ID_MODEL_FROM_DATABASE=(.+)$/m', $record, $match) ? trim($match[1]) : null;
+        $card = newCard($pci, $vendor, readAttribute("$device/product_name") ?? $model
+            ?? ($deviceId ? $vendor . ' [' . substr($vendorId, 2) . ':' . substr($deviceId, 2) . ']' : $vendor));
+        $card['driver'] = linkName("$device/driver");
+        $card['gpu'] = metric(readAttribute("$device/gpu_busy_percent"));
+        $card['memUsed'] = scaledAttribute("$device/mem_info_vram_used", 1048576);
+        $card['memTotal'] = scaledAttribute("$device/mem_info_vram_total", 1048576);
+        foreach (glob("$device/hwmon/hwmon*") ?: [] as $sensor) {
+            $card['temperature'] ??= scaledAttribute("$sensor/temp1_input", 1000);
+            $card['power'] ??= scaledAttribute("$sensor/power1_average", 1000000)
+                ?? scaledAttribute("$sensor/power1_input", 1000000);
+        }
+        $card['vfTotal'] = metric(readAttribute("$device/sriov_totalvfs"));
+        $card['vfEnabled'] = metric(readAttribute("$device/sriov_numvfs"));
+
+        $providers = [$pci => $device];
+        foreach (glob("$device/virtfn*") ?: [] as $link) {
+            $vf = pciAddress(linkName($link) ?? '');
+            if ($vf !== null) {
+                $providers[$vf] = $link;
+                $card['vfs'][] = [
+                    'index' => (int) substr(basename($link), 6), 'pci' => $vf, 'driver' => linkName("$link/driver"),
+                ];
+            }
+        }
+        foreach ($providers as $parent => $path) {
+            $parents[$parent] = $pci;
+            foreach (glob("$path/mdev_supported_types/*", GLOB_ONLYDIR) ?: [] as $type) {
+                $card['profiles'][] = [
+                    'parent' => $parent, 'type' => basename($type), 'name' => readAttribute("$type/name"),
+                    'available' => metric(readAttribute("$type/available_instances")),
+                ];
+            }
+        }
+        $cards[$pci] = $card;
+    }
+
+    foreach (glob("$sys/bus/mdev/devices/*") ?: [] as $device) {
+        $path = realpath($device);
+        $parent = $path === false ? '' : basename(dirname($path));
+        if (isset($parents[$parent])) {
+            $cards[$parents[$parent]]['mdevs'][] = [
+                'uuid' => basename($device), 'parent' => $parent, 'type' => linkName("$device/mdev_type"),
+                'name' => readAttribute("$device/mdev_type/name"),
+            ];
+        }
+    }
+    return $cards;
+}
+
+function libvirtPciAddress(?\SimpleXMLElement $address): ?string
+{
+    $parts = [];
+    foreach (['domain', 'bus', 'slot', 'function'] as $key) {
+        $value = (string) ($address[$key] ?? '');
+        if (!preg_match('/^0x[0-9a-f]{1,4}$/iD', $value)) {
+            return null;
+        }
+        $parts[] = hexdec(substr($value, 2));
+    }
+    return pciAddress(sprintf('%04x:%02x:%02x.%x', ...$parts));
+}
+
+function addVmNames(array &$cards, string $runtime): void
+{
+    if (!function_exists('simplexml_load_file')) {
+        return;
+    }
+    $domains = $devices = $pciGuests = [];
+    foreach (glob("$runtime/*.xml") ?: [] as $path) {
+        $xml = @simplexml_load_file($path, 'SimpleXMLElement', LIBXML_NONET);
+        if ($xml === false) {
+            continue;
+        }
+        $domain = $xml->getName() === 'domain' ? $xml : $xml->domain;
+        $name = reportedText((string) $domain->name);
+        if ($name === null) {
+            continue;
+        }
+        $domains[strtolower((string) $domain->uuid)] = $name;
+        foreach ($domain->devices->hostdev ?? [] as $hostdev) {
+            $address = $hostdev->source->address ?? null;
+            if ((string) $hostdev['type'] === 'mdev' && isset($address['uuid'])) {
+                $devices[strtolower((string) $address['uuid'])] = $name;
+            } elseif ((string) $hostdev['type'] === 'pci' && ($pci = libvirtPciAddress($address)) !== null) {
+                $pciGuests[$pci] = $name;
+            }
+        }
+    }
+    unset($domains[''], $devices['']);
+    foreach ($cards as &$card) {
+        foreach ($card['mdevs'] as &$mdev) {
+            $mdev['vmName'] = $devices[strtolower($mdev['uuid'])] ?? null;
+        }
+        unset($mdev);
+        foreach ($card['vfs'] as &$vf) {
+            $vf['vmName'] = $pciGuests[$vf['pci']] ?? null;
+        }
+        unset($vf);
+        if ($card['vgpu'] !== null) {
+            foreach ($card['vgpu']['instances'] as &$instance) {
+                $instance['vmName'] ??= $domains[strtolower($instance['vmId'] ?? '')]
+                    ?? $devices[strtolower($instance['uuid'] ?? '')] ?? null;
+            }
+            unset($instance);
+        }
+    }
+}
+
+function collectStatus(string $sys = '/sys', ?callable $query = null, string $runtime = '/run'): array
+{
+    $query ??= __NAMESPACE__ . '\\runSmi';
+    $cards = pciInventory($sys, "$runtime/udev/data");
+    $warnings = [];
+    if (!is_readable("$sys/bus/pci/devices")) {
+        $warnings[] = 'pci-unavailable';
+    }
+    [$code, $output] = $query(['--query-gpu=' . GPU_FIELDS, '--format=csv,noheader,nounits']);
+    $readings = $code === 0 ? parseGpuCsv($output) : [];
+    foreach ($readings as $pci => $reading) {
+        $cards[$pci] = array_replace($cards[$pci] ?? newCard($pci, 'NVIDIA'),
+            array_filter($reading, static function ($value) { return $value !== null; }));
+    }
+    $hasNvidia = in_array('NVIDIA', array_column($cards, 'vendor'), true);
+    if (($hasNvidia || !$cards) && !$readings) {
+        $warnings[] = $code === 127 ? 'smi-missing' : 'smi-unavailable';
+    }
+    if (($hasNvidia || !$cards) && !in_array($code, [126, 127], true)) {
+        [$vgpuCode, $output] = $query(['vgpu', '-q']);
+        $reports = $vgpuCode === 0 ? parseVgpuReport($output) : [];
+        foreach ($reports as $pci => $report) {
+            $cards[$pci] ??= newCard($pci, 'NVIDIA');
+            $cards[$pci]['vgpu'] = $report;
+        }
+        if (!$reports) {
+            $warnings[] = 'vgpu-unavailable';
+        }
+    }
+    foreach ($cards as $card) {
+        if ($card['mdevs'] || $card['vfs'] || !empty($card['vgpu']['instances'])) {
+            addVmNames($cards, "$runtime/libvirt/qemu");
+            break;
+        }
+    }
+    ksort($cards);
+    return ['collectedAt' => gmdate('c'), 'gpus' => array_values($cards), 'warnings' => $warnings];
+}
+]]></INLINE>
+</FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/lib/Nvidia.php" Mode="0644">
+<SHA256>9e356ee079e921612b7454de6845a40434d40f82307ddf6b261ad8b1d7b05969</SHA256>
+<MD5>550ebc3291529e190a7714734911843c</MD5>
+<INLINE><![CDATA[<?php
+declare(strict_types=1);
+
+namespace VgpuStatus;
+
+const GPU_FIELDS = 'pci.bus_id,name,driver_version,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw';
+
+function pciAddress(string $value): ?string
+{
+    return preg_match('/^(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$/iD', trim($value), $match)
+        ? strtolower($match[1]) : null;
+}
+
+function reportedText(?string $value): ?string
+{
+    $value = trim($value ?? '');
+    return in_array(strtolower(trim($value, '[]')), ['', '-', 'n/a', 'unknown', 'not supported', 'not available'], true)
+        ? null : $value;
+}
+
+function metric(?string $value): ?float
+{
+    return preg_match('/^(-?\d+(?:\.\d+)?)\s*(?:%|MiB|W|C)?$/iD', trim($value ?? ''), $match)
+        ? (float) $match[1] : null;
+}
+
+function parseGpuCsv(string $output): array
+{
+    $cards = [];
+    foreach (explode("\n", $output) as $line) {
+        $fields = str_getcsv($line, ',', '"', '');
+        if (count($fields) !== 8 || !($pci = pciAddress($fields[0]))) {
+            continue;
+        }
+        $cards[$pci] = [
+            'name' => reportedText($fields[1]), 'driverVersion' => reportedText($fields[2]),
+            'gpu' => metric($fields[3]), 'memUsed' => metric($fields[4]), 'memTotal' => metric($fields[5]),
+            'temperature' => metric($fields[6]), 'power' => metric($fields[7]),
+        ];
+    }
+    return $cards;
+}
+
+function parseVgpuReport(string $output): array
+{
+    $identity = [
+        'vm id' => 'vmId', 'vm name' => 'vmName', 'vgpu name' => 'profile', 'vgpu type' => 'typeId',
+        'vgpu uuid' => 'uuid', 'guest driver version' => 'guestDriver', 'license status' => 'license',
+    ];
+    $utilization = ['gpu' => 'gpu', 'memory' => 'memory', 'encoder' => 'encoder', 'decoder' => 'decoder'];
+    $reports = [];
+    $pci = $index = null;
+    $section = '';
+
+    foreach (explode("\n", $output) as $line) {
+        $line = trim($line);
+        if (preg_match('/^GPU\s+(\S+)$/iD', $line, $header)) {
+            $pci = pciAddress($header[1]);
+            $index = null;
+            $section = '';
+            continue;
+        }
+        if ($pci === null || $line === '') {
+            continue;
+        }
+        $pair = explode(':', $line, 2);
+        if (count($pair) !== 2) {
+            $section = strtolower($line);
+            continue;
+        }
+        $key = strtolower(trim($pair[0]));
+        $value = trim($pair[1]);
+        if ($key === 'active vgpus' || $key === 'vgpu id') {
+            $reports[$pci] ??= ['active' => null, 'instances' => []];
+            $section = '';
+            if ($key === 'active vgpus') {
+                $reports[$pci]['active'] = preg_match('/^\d+$/D', $value) ? (int) $value : null;
+                $index = null;
+            } else {
+                $index = count($reports[$pci]['instances']);
+                $reports[$pci]['instances'][] = ['id' => reportedText($value)];
+            }
+        } elseif ($index !== null) {
+            if (isset($identity[$key])) {
+                $reports[$pci]['instances'][$index][$identity[$key]] = reportedText($value);
+            } elseif ($section === 'utilization' && isset($utilization[$key])) {
+                $reports[$pci]['instances'][$index][$utilization[$key]] = metric($value);
+            } elseif (in_array($section, ['fb memory usage', 'frame buffer usage', 'framebuffer usage'], true)
+                && in_array($key, ['used', 'total'], true)) {
+                $reports[$pci]['instances'][$index][$key === 'used' ? 'memUsed' : 'memTotal'] = metric($value);
+            }
+        }
+    }
+    return $reports;
+}
+
+function runSmi(array $arguments): array
+{
+    $binary = is_executable('/usr/bin/nvidia-smi') ? '/usr/bin/nvidia-smi' : '/usr/local/bin/nvidia-smi';
+    if (!is_executable($binary)) {
+        return [127, ''];
+    }
+    $timeout = is_executable('/usr/bin/timeout') ? '/usr/bin/timeout' : '/bin/timeout';
+    if (!is_executable($timeout) || !function_exists('exec')) {
+        return [126, ''];
+    }
+    $command = array_merge([$timeout, '-k', '1s', '4s', $binary], $arguments);
+    exec('LC_ALL=C ' . implode(' ', array_map('escapeshellarg', $command)) . ' 2>&1', $lines, $code);
+    return [$code, implode("\n", $lines)];
+}
+]]></INLINE>
+</FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/status.css" Mode="0644">
+<SHA256>6a42d150b99c511c97f6c3759232a29d9f0f8662fb5567511c0ef6062a4f67b4</SHA256>
+<MD5>a7d48bec6f37c5fe844ad7ad032f92ff</MD5>
+<INLINE><![CDATA[.vgs {
+    --vgs-border: rgba(128, 128, 128, .32);
+    --vgs-tint: rgba(128, 128, 128, .09);
+    min-width: 0;
+    text-align: start;
+    white-space: normal;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.vgs[data-vgs-view="detail"] { max-width: 74rem; margin: 1rem auto; padding: 0 1rem; }
+.vgs .vgs-toolbar, .vgs .vgs-between, .vgs .vgs-summary {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .65rem;
+}
+.vgs .vgs-toolbar, .vgs .vgs-between { justify-content: space-between; }
+.vgs .vgs-toolbar { align-items: center; margin-bottom: .5rem; }
+.vgs .vgs-refresh { margin: 0; min-width: 0; padding: .22rem .7rem; cursor: pointer; }
+.vgs .vgs-refresh:disabled { opacity: .55; cursor: wait; }
+.vgs .vgs-muted, .vgs .vgs-meta, .vgs .vgs-note, .vgs dt { opacity: .76; }
+.vgs .vgs-meta, .vgs .vgs-note, .vgs .vgs-toolbar { font-size: .9em; }
+.vgs .vgs-card { padding: .65rem 0; border-top: 1px solid var(--vgs-border); }
+.vgs[data-vgs-view="detail"] .vgs-card {
+    margin: 0 0 1rem; padding: 1rem; border: 1px solid var(--vgs-border); border-radius: .4rem;
+}
+.vgs .vgs-name { flex: 1 1 auto; font-size: 1.08em; }
+.vgs .vgs-badge { padding: .1em .55em; border-radius: .3em; background: var(--vgs-tint); font-size: .9em; }
+.vgs .vgs-gauges, .vgs .vgs-fields {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .55rem 1rem;
+    margin: .65rem 0 .35rem;
+}
+.vgs .vgs-gauge progress { width: 100%; height: .45rem; display: block; margin-top: .2rem; accent-color: #e77b32; }
+.vgs .vgs-summary, .vgs .vgs-instance { background: var(--vgs-tint); padding: .4rem .6rem; margin-top: .4rem; }
+.vgs .vgs-note, .vgs .vgs-more { display: block; margin-top: .5rem; }
+.vgs .vgs-warning { margin: .5rem 0; padding-inline-start: .6rem; border-inline-start: 3px solid #db8639; }
+.vgs h3 { margin: 1rem 0 .25rem; font-size: 1em; }
+.vgs .vgs-fields dt, .vgs .vgs-fields dd { margin: 0; padding: 0; float: none; width: auto; text-align: start; }
+.vgs .vgs-fields dt { font-size: .9em; }
+.vgs .vgs-disclosure { margin-top: .8rem; }
+.vgs .vgs-disclosure summary { cursor: pointer; }
+.vgs .vgs-scroll { overflow-x: auto; }
+.vgs .vgs-scroll table { border-collapse: collapse; width: 100%; margin: .4rem 0 0; }
+.vgs .vgs-scroll th, .vgs .vgs-scroll td { padding: .3rem .5rem; text-align: start; border-bottom: 1px solid var(--vgs-border); }
+]]></INLINE>
+</FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/status.js" Mode="0644">
+<SHA256>8e496e547d57b92d344546b42c7d674e983ee66cdcb53653ad1d061e56d4cbdd</SHA256>
+<MD5>c9cea74f5eb41c5cecf421d7c64ace57</MD5>
+<INLINE><![CDATA[(() => {
+    'use strict';
+
+    const unavailable = '—';
+    const messages = {
+        'pci-unavailable': '无法读取宿主机 PCI 设备列表。',
+        'smi-missing': '未找到 nvidia-smi。NVIDIA 运行指标需要宿主机驱动。',
+        'smi-unavailable': 'nvidia-smi 未返回物理卡指标，请检查宿主机驱动或 PCI 直通绑定。',
+        'vgpu-unavailable': '未取得 NVIDIA vGPU 报告。普通驱动、直通或不支持 vGPU 的卡可能没有此报告。',
+    };
+
+    function element(tag, className, text) {
+        const result = document.createElement(tag);
+        if (className) result.className = className;
+        if (text != null) result.textContent = text;
+        return result;
+    }
+
+    function number(value, suffix = '') {
+        return Number.isFinite(value) ? `${value}${suffix}` : unavailable;
+    }
+
+    function memory(source) {
+        return source.memUsed == null && source.memTotal == null ? unavailable
+            : `${number(source.memUsed)} / ${number(source.memTotal)} MiB`;
+    }
+
+    function fieldList(fields) {
+        const list = element('dl', 'vgs-fields');
+        for (const [label, value] of fields) {
+            const field = element('div');
+            field.append(element('dt', '', label), element('dd', '', value ?? unavailable));
+            list.append(field);
+        }
+        return list;
+    }
+
+    function gauge(label, value, percent) {
+        const box = element('div', 'vgs-gauge');
+        const line = element('div', 'vgs-between');
+        line.append(element('span', 'vgs-muted', label), element('strong', '', value));
+        box.append(line);
+        if (Number.isFinite(percent)) {
+            const bar = element('progress');
+            bar.max = 100;
+            bar.value = Math.max(0, Math.min(100, percent));
+            bar.setAttribute('aria-label', label);
+            box.append(bar);
+        }
+        return box;
+    }
+
+    function instanceTitle(instance) {
+        return instance.vmName ?? instance.vmId ?? `vGPU ${instance.id ?? unavailable}`;
+    }
+
+    function instanceDetail(instance) {
+        const box = element('div', 'vgs-instance');
+        const heading = element('div', 'vgs-between');
+        heading.append(element('strong', '', instanceTitle(instance)), element('span', 'vgs-badge', instance.profile ?? '配置未报告'));
+        box.append(heading, fieldList([
+            ['帧缓冲（已用 / 分配）', memory(instance)], ['GPU 利用率', number(instance.gpu, '%')],
+            ['显存带宽利用率', number(instance.memory, '%')], ['编码 / 解码', `${number(instance.encoder, '%')} / ${number(instance.decoder, '%')}`],
+            ['客户机驱动', instance.guestDriver], ['授权状态', instance.license], ['VM ID', instance.vmId],
+            ['vGPU ID / 类型 ID', `${instance.id ?? unavailable} / ${instance.typeId ?? unavailable}`], ['vGPU UUID', instance.uuid],
+        ]));
+        return box;
+    }
+
+    function disclosure(key, title, headers, rows, openKeys) {
+        const block = element('details', 'vgs-disclosure');
+        block.dataset.vgsKey = key;
+        block.open = openKeys.has(key);
+        const scroller = element('div', 'vgs-scroll');
+        const table = element('table');
+        const heading = table.createTHead().insertRow();
+        for (const title of headers) {
+            const cell = element('th', '', title);
+            cell.scope = 'col';
+            heading.append(cell);
+        }
+        const body = table.createTBody();
+        for (const values of rows) {
+            const row = body.insertRow();
+            for (const value of values) row.insertCell().textContent = value ?? unavailable;
+        }
+        scroller.append(table);
+        block.append(element('summary', '', title), scroller);
+        return block;
+    }
+
+    function gpuCard(card, detailed, openKeys) {
+        const box = element('section', 'vgs-card');
+        const heading = element('div', 'vgs-between');
+        heading.append(element('strong', 'vgs-name', card.name));
+        const report = card.vgpu;
+        const instances = report?.instances ?? [];
+        if (report || card.vendor === 'NVIDIA') {
+            heading.append(element('span', 'vgs-badge', `活跃 vGPU：${number(report?.active)}`));
+        }
+        if (card.mdevs.length || card.profiles.length) {
+            heading.append(element('span', 'vgs-badge', `已创建 mdev：${card.mdevs.length}`));
+        }
+        const info = [card.vendor, card.pci, card.driver, card.driverVersion].filter(Boolean);
+        if (card.vfTotal > 0) info.push(`SR-IOV VF：${number(card.vfEnabled)} / ${card.vfTotal}`);
+        box.append(heading, element('div', 'vgs-meta', info.join(' · ')));
+        const gauges = element('div', 'vgs-gauges');
+        gauges.append(gauge('GPU', number(card.gpu, '%'), card.gpu), gauge('显存', memory(card),
+            card.memTotal > 0 && card.memUsed != null ? 100 * card.memUsed / card.memTotal : null));
+        box.append(gauges, element('div', 'vgs-meta', `温度 ${number(card.temperature, ' °C')}　·　功耗 ${number(card.power, ' W')}`));
+
+        if (detailed && instances.length) box.append(element('h3', '', 'vGPU 实例'));
+        for (const instance of detailed ? instances : instances.slice(0, 3)) {
+            if (detailed) {
+                box.append(instanceDetail(instance));
+            } else {
+                const line = element('div', 'vgs-summary');
+                line.append(element('strong', '', instanceTitle(instance)), element('span', '', instance.profile ?? '配置未报告'),
+                    element('span', 'vgs-muted', `GPU ${number(instance.gpu, '%')}`));
+                box.append(line);
+            }
+        }
+        if (!detailed && instances.length > 3) box.append(element('div', 'vgs-meta', `还有 ${instances.length - 3} 个实例，见完整详情。`));
+        if (!detailed && !instances.length) {
+            const assigned = card.vfs.filter(vf => vf.vmName);
+            const summaries = card.mdevs.map(device => [device.vmName ?? device.uuid, `mdev · ${device.name ?? device.type ?? unavailable}`])
+                .concat(assigned.map(vf => [vf.vmName, `VF ${vf.index} · ${vf.pci}`]));
+            for (const [name, device] of summaries.slice(0, 3)) {
+                const line = element('div', 'vgs-summary');
+                line.append(element('strong', '', name), element('span', '', device));
+                box.append(line);
+            }
+        }
+        if (report?.active === 0 && !instances.length) {
+            box.append(element('div', 'vgs-note', '当前没有活跃的 NVIDIA vGPU。'));
+        } else if (report && report.active !== instances.length) {
+            box.append(element('div', 'vgs-note', `驱动返回 ${instances.length} 条实例明细，活跃数以驱动报告为准。`));
+        } else if (!report && card.vendor === 'NVIDIA') {
+            box.append(element('div', 'vgs-note', '驱动未报告此卡的 vGPU 状态。'));
+        }
+        if (detailed && card.mdevs.length) {
+            box.append(disclosure(`${card.pci}/mdevs`, `已创建的 mdev（${card.mdevs.length}）`,
+                ['实例 UUID', '配置 / 类型', '父 PCI', '关联虚拟机'],
+                card.mdevs.map(device => [device.uuid, device.name ?? device.type, device.parent, device.vmName]), openKeys));
+        }
+        if (detailed && card.vfs.length) {
+            box.append(disclosure(`${card.pci}/vfs`, `SR-IOV 虚拟功能（${card.vfs.length}）`,
+                ['VF 编号', 'PCI 地址', '宿主驱动', 'PCI 直通虚拟机'],
+                card.vfs.map(vf => [vf.index, vf.pci, vf.driver, vf.vmName]), openKeys));
+        }
+        if (detailed && card.profiles.length) {
+            box.append(disclosure(`${card.pci}/profiles`, `可用配置类型（${card.profiles.length} 条，剩余数不可相加）`,
+                ['配置名称', '类型 ID', '父 PCI', '当前可创建'],
+                card.profiles.map(profile => [profile.name, profile.type, profile.parent, profile.available]), openKeys));
+        }
+        return box;
+    }
+
+    function mount(root) {
+        if (root.dataset.vgsReady) return;
+        root.dataset.vgsReady = 'true';
+        const detailed = root.dataset.vgsView === 'detail';
+        const toolbar = element('div', 'vgs-toolbar');
+        const status = element('span', 'vgs-muted', '正在读取 GPU 状态…');
+        status.setAttribute('role', 'status');
+        const refresh = element('button', 'vgs-refresh', '刷新');
+        refresh.type = 'button';
+        toolbar.append(status, refresh);
+        const body = element('div', 'vgs-body');
+        root.replaceChildren(toolbar, body);
+        if (!detailed) {
+            const link = element('a', 'vgs-more', '查看完整 vGPU 详情 →');
+            link.href = '/Tools/VgpuOverview';
+            root.append(link);
+        }
+
+        let timer;
+        let busy = false;
+        let lastTime = '';
+        async function update() {
+            clearTimeout(timer);
+            if (busy || document.hidden || !root.isConnected) return;
+            busy = refresh.disabled = true;
+            const controller = new AbortController();
+            const deadline = setTimeout(() => controller.abort(), 15000);
+            try {
+                const response = await fetch('/plugins/vgpu-status/status.php', {cache: 'no-store', signal: controller.signal});
+                if (!response.ok) throw new Error('status');
+                const snapshot = await response.json();
+                const content = document.createDocumentFragment();
+                const openKeys = new Set(Array.from(body.querySelectorAll('details[open]'), item => item.dataset.vgsKey));
+                for (const card of snapshot.gpus) content.append(gpuCard(card, detailed, openKeys));
+                if (!snapshot.gpus.length) content.append(element('p', 'vgs-note', '未检测到宿主机可见的物理 GPU。'));
+                for (const warning of snapshot.warnings) {
+                    if (messages[warning]) content.append(element('p', 'vgs-warning', messages[warning]));
+                }
+                body.replaceChildren(content);
+                lastTime = new Date(snapshot.collectedAt).toLocaleTimeString();
+                status.textContent = `${snapshot.gpus.length} 张物理卡 · ${lastTime} 更新`;
+            } catch {
+                status.textContent = lastTime ? `刷新失败，保留 ${lastTime} 的数据` : '读取失败，请检查 WebGUI 连接后重试。';
+            } finally {
+                clearTimeout(deadline);
+                busy = refresh.disabled = false;
+                if (!document.hidden && root.isConnected) timer = setTimeout(update, 10000);
+            }
+        }
+        refresh.addEventListener('click', update);
+        document.addEventListener('visibilitychange', () => document.hidden ? clearTimeout(timer) : update());
+        update();
+    }
+
+    const start = () => document.querySelectorAll('[data-vgs-view]').forEach(mount);
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, {once: true});
+    else start();
+})();
+]]></INLINE>
+</FILE>
+<FILE Name="/usr/local/emhttp/plugins/vgpu-status/status.php" Mode="0644">
+<SHA256>b6fea744b87ecee3b1d61a89b28315229c5aaad881f272baf938f33d04a44089</SHA256>
+<MD5>fd4aae62098a0ff63e0266b843f27ade</MD5>
+<INLINE><![CDATA[<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/lib/Inventory.php';
+
+use function VgpuStatus\collectStatus;
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+if (PHP_SAPI !== 'cli' && $_SERVER['REQUEST_METHOD'] !== 'GET') {
+    header('Allow: GET', true, 405);
+    echo '{"error":"method-not-allowed"}';
+    return;
+}
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
+
+$cache = @fopen('/run/vgpu-status/snapshot.json', 'c+');
+try {
+    $locked = $cache && flock($cache, LOCK_EX);
+    $age = $locked ? time() - fstat($cache)['mtime'] : null;
+    if ($locked && $age >= 0 && $age < 5) {
+        $snapshot = stream_get_contents($cache);
+        if ($snapshot !== '' && is_array(json_decode($snapshot, true))) {
+            echo $snapshot;
+            return;
+        }
+    }
+    $snapshot = json_encode(collectStatus(), JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+    if ($locked) {
+        rewind($cache);
+        ftruncate($cache, 0);
+        fwrite($cache, $snapshot);
+        fflush($cache);
+    }
+    echo $snapshot;
+} catch (Throwable $error) {
+    http_response_code(503);
+    echo '{"error":"collection-failed"}';
+} finally {
+    if ($cache) {
+        fclose($cache);
+    }
+}
+]]></INLINE>
+</FILE>
+<FILE Method="remove" Run="/bin/sh"><INLINE><![CDATA[rm -rf -- /usr/local/emhttp/plugins/vgpu-status /run/vgpu-status
+]]></INLINE></FILE>
+</PLUGIN>
