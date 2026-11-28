@@ -8,7 +8,7 @@
     overflow-wrap: anywhere;
 }
 .vgs[data-vgs-view="detail"] { max-width: 74rem; margin: 1rem auto; padding: 0 1rem; }
-.vgs .vgs-toolbar, .vgs .vgs-between, .vgs .vgs-summary {
+.vgs .vgs-toolbar, .vgs .vgs-between {
     display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .65rem;
 }
 .vgs .vgs-toolbar, .vgs .vgs-between { justify-content: space-between; }
@@ -28,7 +28,9 @@
     margin: .65rem 0 .35rem;
 }
 .vgs .vgs-gauge progress { width: 100%; height: .45rem; display: block; margin-top: .2rem; accent-color: #e77b32; }
-.vgs .vgs-summary, .vgs .vgs-instance { background: var(--vgs-tint); padding: .4rem .6rem; margin-top: .4rem; }
+.vgs .vgs-instance { background: var(--vgs-tint); padding: .4rem .6rem; margin-top: .4rem; border-inline-start: 2px solid var(--vgs-border); }
+.vgs .vgs-caption { font-weight: 600; margin-top: .45rem; font-size: .9em; }
+.vgs .vgs-instance .vgs-fields { margin-top: .2rem; }
 .vgs .vgs-note, .vgs .vgs-more { display: block; margin-top: .5rem; }
 .vgs .vgs-warning { margin: .5rem 0; padding-inline-start: .6rem; border-inline-start: 3px solid #db8639; }
 .vgs h3 { margin: 1rem 0 .25rem; font-size: 1em; }

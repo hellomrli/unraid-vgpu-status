@@ -3,33 +3,20 @@ declare(strict_types=1);
 
 namespace VgpuStatus;
 
+require_once __DIR__ . '/System.php';
+
 const GPU_FIELDS = 'pci.bus_id,name,driver_version,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw';
-
-function pciAddress(string $value): ?string
-{
-    return preg_match('/^(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$/iD', trim($value), $match)
-        ? strtolower($match[1]) : null;
-}
-
-function reportedText(?string $value): ?string
-{
-    $value = trim($value ?? '');
-    return in_array(strtolower(trim($value, '[]')), ['', '-', 'n/a', 'unknown', 'not supported', 'not available'], true)
-        ? null : $value;
-}
-
-function metric(?string $value): ?float
-{
-    return preg_match('/^(-?\d+(?:\.\d+)?)\s*(?:%|MiB|W|C)?$/iD', trim($value ?? ''), $match)
-        ? (float) $match[1] : null;
-}
+const GPU_EXTRA_FIELDS = [
+    'memBusy' => 'utilization.memory', 'encoder' => 'utilization.encoder', 'decoder' => 'utilization.decoder',
+    'coreClock' => 'clocks.current.graphics', 'memClock' => 'clocks.current.memory', 'fanPercent' => 'fan.speed', 'powerLimit' => 'power.limit',
+];
 
 function parseGpuCsv(string $output): array
 {
     $cards = [];
     foreach (explode("\n", $output) as $line) {
         $fields = str_getcsv($line, ',', '"', '');
-        if (count($fields) !== 8 || !($pci = pciAddress($fields[0]))) {
+        if (!in_array(count($fields), [8, 8 + count(GPU_EXTRA_FIELDS)], true) || !($pci = pciAddress($fields[0]))) {
             continue;
         }
         $cards[$pci] = [
@@ -37,6 +24,9 @@ function parseGpuCsv(string $output): array
             'gpu' => metric($fields[3]), 'memUsed' => metric($fields[4]), 'memTotal' => metric($fields[5]),
             'temperature' => metric($fields[6]), 'power' => metric($fields[7]),
         ];
+        foreach (array_keys(GPU_EXTRA_FIELDS) as $index => $key) {
+            $cards[$pci][$key] = metric($fields[8 + $index] ?? null);
+        }
     }
     return $cards;
 }
@@ -45,7 +35,7 @@ function parseVgpuReport(string $output): array
 {
     $identity = [
         'vm id' => 'vmId', 'vm name' => 'vmName', 'vgpu name' => 'profile', 'vgpu type' => 'typeId',
-        'vgpu uuid' => 'uuid', 'guest driver version' => 'guestDriver', 'license status' => 'license',
+        'vgpu uuid' => 'uuid', 'mdev uuid' => 'mdevUuid', 'guest driver version' => 'guestDriver', 'license status' => 'license',
     ];
     $utilization = ['gpu' => 'gpu', 'memory' => 'memory', 'encoder' => 'encoder', 'decoder' => 'decoder'];
     $reports = [];
@@ -94,17 +84,26 @@ function parseVgpuReport(string $output): array
     return $reports;
 }
 
-function runSmi(array $arguments): array
+function collectNvidia(array &$cards, array $eligible, callable $query): array
 {
-    $binary = is_executable('/usr/bin/nvidia-smi') ? '/usr/bin/nvidia-smi' : '/usr/local/bin/nvidia-smi';
-    if (!is_executable($binary)) {
-        return [127, ''];
+    $format = '--format=csv,noheader,nounits';
+    [$code, $output] = $query(['--query-gpu=' . GPU_FIELDS . ',' . implode(',', GPU_EXTRA_FIELDS), $format]);
+    if ($code === 2 || ($code !== 0 && stripos($output, 'not a valid field') !== false)) {
+        [$code, $output] = $query(['--query-gpu=' . GPU_FIELDS, $format]);
     }
-    $timeout = is_executable('/usr/bin/timeout') ? '/usr/bin/timeout' : '/bin/timeout';
-    if (!is_executable($timeout) || !function_exists('exec')) {
-        return [126, ''];
+    $readings = $code === 0 ? array_intersect_key(parseGpuCsv($output), $eligible) : [];
+    foreach ($readings as $pci => $reading) {
+        $cards[$pci] = array_replace($cards[$pci], array_filter($reading, static function ($value) { return $value !== null; }));
     }
-    $command = array_merge([$timeout, '-k', '1s', '4s', $binary], $arguments);
-    exec('LC_ALL=C ' . implode(' ', array_map('escapeshellarg', $command)) . ' 2>&1', $lines, $code);
-    return [$code, implode("\n", $lines)];
+    if (!in_array($code, [124, 126, 127, 137], true)) {
+        [$vgpuCode, $output] = $query(['vgpu', '-q']);
+        if ($vgpuCode === 0) {
+            foreach (array_intersect_key(parseVgpuReport($output), $eligible) as $pci => $report) {
+                if ($report['active'] !== null || $report['instances']) {
+                    $cards[$pci]['vgpu'] = $report;
+                }
+            }
+        }
+    }
+    return $readings ? [] : [$code === 127 ? 'smi-missing' : 'smi-unavailable'];
 }

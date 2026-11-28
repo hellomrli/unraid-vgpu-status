@@ -4,10 +4,10 @@ Menu="Dashboard:0"
 $mytiles['vgpu-status']['column2'] = <<<HTML
 <tbody id="tblVgpuStatus" title="GPU / vGPU 状态">
 <tr><td><i class="icon-hardware f32"></i><div class="section">GPU / vGPU 状态</div>
-<a href="/Tools/VgpuOverview" title="查看 vGPU 详情"><i class="fa fa-fw fa-list control"></i></a></td></tr>
+<a href="/Tools/VgpuOverview" title="查看显卡详情"><i class="fa fa-fw fa-list control"></i></a></td></tr>
 <tr><td><div class="vgs" data-vgs-view="dashboard">正在读取 GPU 状态…</div></td></tr>
 </tbody>
 HTML;
 ?>
-<link rel="stylesheet" href="/plugins/vgpu-status/status.css">
-<script src="/plugins/vgpu-status/status.js" defer></script>
+<link rel="stylesheet" href="/plugins/vgpu-status/status.css?v=<?= (int) @filemtime('/usr/local/emhttp/plugins/vgpu-status/status.css') ?>">
+<script src="/plugins/vgpu-status/status.js?v=<?= (int) @filemtime('/usr/local/emhttp/plugins/vgpu-status/status.js') ?>" defer></script>

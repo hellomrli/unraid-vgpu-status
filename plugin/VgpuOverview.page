@@ -3,6 +3,6 @@ Title="GPU / vGPU 状态"
 Icon="icon-hardware"
 Tag="microchip"
 ---
-<link rel="stylesheet" href="/plugins/vgpu-status/status.css">
+<link rel="stylesheet" href="/plugins/vgpu-status/status.css?v=<?= (int) @filemtime('/usr/local/emhttp/plugins/vgpu-status/status.css') ?>">
 <div class="vgs" data-vgs-view="detail">正在读取 GPU 状态…</div>
-<script src="/plugins/vgpu-status/status.js" defer></script>
+<script src="/plugins/vgpu-status/status.js?v=<?= (int) @filemtime('/usr/local/emhttp/plugins/vgpu-status/status.js') ?>" defer></script>

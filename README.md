@@ -1,6 +1,6 @@
 # Unraid GPU / vGPU 状态
 
-在 Unraid 的 **Dashboard** 上查看每张物理显卡，以及哪些虚拟机正在使用 NVIDIA vGPU。点击 **查看完整 vGPU 详情**，或进入 **Tools → GPU / vGPU 状态**，可以查看每个实例的配置与负载。插件只读，可与 [GPU Statistics](https://github.com/thor2002ro/gpustat-unraid) 并存，不需要安装原插件。
+在 Unraid 的 **Dashboard** 上查看宿主机正在管理的显卡。无需选择厂商：插件按 PCI 设备、绑定的驱动和实际读到的指标生成面板；未绑定驱动或整卡直通的设备不显示，空闲但已启用的卡仍会显示。点击 **查看显卡详情**，或进入 **Tools → GPU / vGPU 状态**，可以查看设备和虚拟机分配。插件只读，不依赖 [GPU Statistics](https://github.com/thor2002ro/gpustat-unraid)。
 
 ## 安装
 
@@ -18,19 +18,30 @@ https://github.com/hellomrli/unraid-vgpu-status/releases/latest/download/vgpu-st
 
 ## 能看到什么
 
+每张卡独立分成两层，Dashboard 和 Tools 都能看到：
+
+1. **物理 GPU 总览**：整卡负载、已用 / 总显存和硬件传感器。Intel 等只提供各引擎占用率时分别显示，不用几个引擎的平均值冒充总负载。
+2. **虚拟实例资源**：在所属物理卡下按实例、mdev 或 VF 分行标识虚拟机与设备 ID；同一虚拟机的多块 vGPU 不会合并。**实时占用**（GPU、已用显存、编解码等）和**分配与容量**（分配显存、地址空间、上下文等配额）分别列出。仪表盘不截断实例；大量没有读数或 VM 归属信息的 VF 可展开查看。
+
 | 数据源 | 显示内容 |
 | --- | --- |
-| `nvidia-smi --query-gpu` | 按 PCI 地址匹配物理卡，显示型号、驱动版本、GPU 利用率、已用 / 总显存、温度和功耗。 |
-| `nvidia-smi vgpu -q` | 每卡活跃 vGPU 数；每实例的虚拟机、vGPU 配置与类型 ID、实例 ID / UUID、已用 / 分配帧缓冲、GPU / 显存带宽 / 编码 / 解码利用率、客户机驱动和授权状态。 |
-| Linux PCI / mdev sysfs | AMD、Intel 等设备的 PCI 身份和驱动；按内核实际暴露的属性显示物理指标。列出已创建的 mdev、父 PCI、各配置当前可创建数，以及 SR-IOV 的已启用 / 总 VF 数、每个 VF 的 PCI 地址与驱动。 |
+| Intel `i915` / `xe` | 从 sysfs 读取各 GT 的实际 / 请求频率和上下限。`i915` 可列出硬件引擎；若已安装 `intel_gpu_top` 且内核提供 PMU，还会按 DRM 节点采样各引擎的负载、RC6 休眠率等。引擎列表不等于利用率。 |
+| AMD `amdgpu` / `radeon` | 按驱动提供的属性显示 GPU / 显存带宽利用率、显存用量、核心 / 显存频率，以及温度、功耗、功耗上限和风扇转速。无需 `radeontop`。 |
+| 宿主机绑定 NVIDIA 驱动的卡 | 使用 `nvidia-smi` 按 PCI 地址读取驱动版本、GPU / 显存带宽 / 编解码利用率、显存、频率、温度、功耗和风扇等。没有这种卡时不调用 `nvidia-smi`，也不显示 NVIDIA 提示。`nouveau` 使用内核数据。 |
+| NVIDIA vGPU Manager | 仅在 `nvidia-smi vgpu -q` 为该卡返回有效报告时显示 vGPU 数和实例。字段包括虚拟机、配置、ID / UUID、帧缓冲、引擎利用率、客户机驱动和授权。普通 NVIDIA 卡不会显示空的 vGPU 栏。 |
+| Linux PCI / DRM / mdev sysfs | PCIe 速率与宽度、DRM 节点、运行时电源状态和 IOMMU 组；有相应设备时列出 mdev、配置可用数和 SR-IOV VF。宿主机管理的物理卡下面已直通给 VM 的 VF 仍然列出。 |
 | 运行中虚拟机的 libvirt XML（可选） | 按 domain UUID、mdev UUID 或直通 VF 的宿主 PCI 地址匹配虚拟机；不按列表顺序或相似名称猜测。 |
+
+**每实例数据取决于虚拟化驱动。** NVIDIA vGPU 使用该实例自己的帧缓冲和利用率报告；只有 UUID 明确匹配才与同卡的 mdev 合并显示。SR-IOV 使用各自 VF 的 PCI 设备计数器，不读取物理卡的数值填充 VF。若驱动暴露 Intel `i915` 的每 VF / GT 配额、`xe` 的每 VF 显存配额，或 GVT-g 的 mdev 配置，也会显示。GGTT / GM 配额是图形地址空间，不是实时显存用量。如果直通后的 VF 只在客户机里提供利用率，面板会标明宿主驱动未报告，而不是显示 `0%`。VF、它承载的 mdev 和驱动报告不能直接相加。
+
+在支持 Intel XPU-SMI 的宿主上，若 `xpu-smi vgpu -d <物理卡PCI地址> --stats -j` 能返回 VF 统计，插件还会按 VF 的 PCI 地址显示计算、渲染、媒体、复制引擎和显存容量使用率。该工具是可选的，普通 Intel 核显不保证支持；它返回的显存百分比不会被当成显存带宽或换算成猜测的 MiB 数。
 
 **三种数字不是一回事：**“活跃 vGPU”来自 NVIDIA 宿主驱动；“已创建 mdev”表示内核中存在的设备，不保证客户机正在使用它；“当前可创建”是特定父设备、特定配置在采样时的可用数。共享同一显存和硬件资源的配置不能相加。VF 也不等于活跃 vGPU。
 
 ## 前提与排查
 
 - 完整的 NVIDIA 实例指标要求宿主机已安装与硬件匹配的 **NVIDIA vGPU Manager**。先在 **Unraid 宿主机**（不是虚拟机或容器）运行 `nvidia-smi` 和 `nvidia-smi vgpu -q`。普通 NVIDIA 驱动通常只能提供物理卡指标；整卡绑定 `vfio-pci` 后宿主机也可能读不到运行指标。
-- `0` 是驱动明确报告的数值；`—` 表示没有取得该字段，不代表零负载或没有实例。不同驱动、客户机状态与虚拟化方式提供的字段不同。没有 `mdev_supported_types` 的新式 VFIO 驱动不会显示 mdev 类型表，但仍可显示 NVIDIA 的 vGPU 报告。
+- 缺失的指标自动隐藏，驱动明确报告的 `0%`、`0 RPM` 或零个实例仍然显示。多行设备表中，只有部分设备提供某个字段时，其余单元格用 `—` 表示未知。如果 Intel 核显只显示节点和引擎列表，可检查 `intel_gpu_top -L` 是否能识别该卡、对应的 DRM 节点是否允许读取 PMU；不必安装 NVIDIA 工具。集成显卡未报告独立显存时不显示显存用量。
 - mdev 与 VF 来自 `/sys/bus/mdev/devices/` 和 `/sys/bus/pci/devices/`；名称匹配只读取 `/run/libvirt/qemu/*.xml` 中的运行状态，libvirt 不可用不影响其余指标。AMD / Intel 不依赖额外工具，也不保证提供 NVIDIA 式的每实例利用率。
 - 页面默认每 10 秒刷新，标签页隐藏时暂停轮询。多个页面可复用 `/run/vgpu-status/` 中 5 秒内的快照；不会持续写启动盘，也没有后台采集进程。需要排查时，可执行 `php /usr/local/emhttp/plugins/vgpu-status/status.php` 查看采集的 JSON。
 

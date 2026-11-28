@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'plugin'
 OUTPUT = ROOT / 'dist' / 'vgpu-status.plg'
 TARGET = '/usr/local/emhttp/plugins/vgpu-status'
-VERSION = '2026.11.29.1'
+VERSION = '2026.11.29.2'
 AUTHOR = 'hellomrli'
 REPOSITORY = f'https://github.com/{AUTHOR}/unraid-vgpu-status'
 
@@ -22,8 +22,9 @@ def build():
         f'<PLUGIN name="vgpu-status" author="{AUTHOR}" version="{VERSION}" min="6.12.0" '
         f'icon="icon-hardware" launch="Tools/VgpuOverview" support="{REPOSITORY}/issues" '
         f'pluginURL="{REPOSITORY}/releases/latest/download/{OUTPUT.name}">',
-        f'<CHANGES>\n### {VERSION}\n- 首次公开发布：支持从 GitHub Releases 安装和检查更新。\n'
-        '- 独立显示物理 GPU、NVIDIA vGPU 实例，以及 mdev 和 SR-IOV 的虚拟机分配。\n</CHANGES>',
+        f'<CHANGES>\n### {VERSION}\n- 按宿主驱动和实际读数生成面板，跳过未绑定或整卡直通的设备。\n'
+        '- 增加 Intel 引擎和频率、AMD 频率和风扇等指标；仅在对应 NVIDIA 卡实际报告时显示 vGPU。\n'
+        '- 整卡总览下逐实例显示实时占用与分配配额，支持 NVIDIA vGPU、mdev 与 SR-IOV VF。\n</CHANGES>',
         '<FILE Run="/bin/sh"><INLINE>' + cdata(
             f'set -eu\ninstall -d -m 0755 {TARGET} {TARGET}/lib\ninstall -d -m 0700 /run/vgpu-status\n'
         ) + '</INLINE></FILE>',

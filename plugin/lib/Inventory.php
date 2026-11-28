@@ -4,32 +4,17 @@ declare(strict_types=1);
 namespace VgpuStatus;
 
 require_once __DIR__ . '/Nvidia.php';
-
-function readAttribute(string $path): ?string
-{
-    $value = @file_get_contents($path);
-    return $value === false ? null : reportedText($value);
-}
-
-function linkName(string $path): ?string
-{
-    $target = @readlink($path);
-    return $target === false ? null : basename($target);
-}
+require_once __DIR__ . '/Telemetry.php';
+require_once __DIR__ . '/VirtualResources.php';
 
 function newCard(string $pci, string $vendor, ?string $name = null): array
 {
     return [
         'pci' => $pci, 'vendor' => $vendor, 'name' => $name ?? $vendor, 'driver' => null, 'driverVersion' => null,
         'gpu' => null, 'memUsed' => null, 'memTotal' => null, 'temperature' => null, 'power' => null,
+        'drmNodes' => [], 'gtClocks' => [], 'engineNames' => [], 'engines' => [],
         'vgpu' => null, 'mdevs' => [], 'profiles' => [], 'vfs' => [], 'vfEnabled' => null, 'vfTotal' => null,
     ];
-}
-
-function scaledAttribute(string $path, int $divisor): ?float
-{
-    $value = metric(readAttribute($path));
-    return $value === null ? null : round($value / $divisor, 2);
 }
 
 function pciInventory(string $sys, string $udev): array
@@ -47,21 +32,19 @@ function pciInventory(string $sys, string $udev): array
         if ($pci === null || ($class === '0x12' && $vendorId !== '0x10de')) {
             continue;
         }
+        $driver = linkName("$device/driver");
+        if ($driver === null || preg_match('/(?:^|[-_])vfio(?:$|[-_])/', $driver)
+            || in_array($driver, ['pci-stub', 'pciback', 'xen-pciback', 'uio_pci_generic'], true)) {
+            continue;
+        }
         $vendor = $vendors[$vendorId] ?? 'PCI GPU';
         $deviceId = readAttribute("$device/device");
         $record = @file_get_contents("$udev/+pci:$pci");
         $model = $record && preg_match('/^E:ID_MODEL_FROM_DATABASE=(.+)$/m', $record, $match) ? trim($match[1]) : null;
         $card = newCard($pci, $vendor, readAttribute("$device/product_name") ?? $model
             ?? ($deviceId ? $vendor . ' [' . substr($vendorId, 2) . ':' . substr($deviceId, 2) . ']' : $vendor));
-        $card['driver'] = linkName("$device/driver");
-        $card['gpu'] = metric(readAttribute("$device/gpu_busy_percent"));
-        $card['memUsed'] = scaledAttribute("$device/mem_info_vram_used", 1048576);
-        $card['memTotal'] = scaledAttribute("$device/mem_info_vram_total", 1048576);
-        foreach (glob("$device/hwmon/hwmon*") ?: [] as $sensor) {
-            $card['temperature'] ??= scaledAttribute("$sensor/temp1_input", 1000);
-            $card['power'] ??= scaledAttribute("$sensor/power1_average", 1000000)
-                ?? scaledAttribute("$sensor/power1_input", 1000000);
-        }
+        $card['driver'] = $driver;
+        collectSensors($card, $device);
         $card['vfTotal'] = metric(readAttribute("$device/sriov_totalvfs"));
         $card['vfEnabled'] = metric(readAttribute("$device/sriov_numvfs"));
 
@@ -70,11 +53,10 @@ function pciInventory(string $sys, string $udev): array
             $vf = pciAddress(linkName($link) ?? '');
             if ($vf !== null) {
                 $providers[$vf] = $link;
-                $card['vfs'][] = [
-                    'index' => (int) substr(basename($link), 6), 'pci' => $vf, 'driver' => linkName("$link/driver"),
-                ];
+                $card['vfs'][] = vfResources($device, $card, $link, $vf);
             }
         }
+        usort($card['vfs'], static function ($left, $right) { return $left['index'] <=> $right['index']; });
         foreach ($providers as $parent => $path) {
             $parents[$parent] = $pci;
             foreach (glob("$path/mdev_supported_types/*", GLOB_ONLYDIR) ?: [] as $type) {
@@ -93,7 +75,7 @@ function pciInventory(string $sys, string $udev): array
         if (isset($parents[$parent])) {
             $cards[$parents[$parent]]['mdevs'][] = [
                 'uuid' => basename($device), 'parent' => $parent, 'type' => linkName("$device/mdev_type"),
-                'name' => readAttribute("$device/mdev_type/name"),
+                'name' => readAttribute("$device/mdev_type/name"), 'quotas' => mdevQuotas($cards[$parents[$parent]]['vendor'], "$device/mdev_type"),
             ];
         }
     }
@@ -151,7 +133,7 @@ function addVmNames(array &$cards, string $runtime): void
         unset($vf);
         if ($card['vgpu'] !== null) {
             foreach ($card['vgpu']['instances'] as &$instance) {
-                $instance['vmName'] ??= $domains[strtolower($instance['vmId'] ?? '')]
+                $instance['vmName'] ??= $domains[strtolower($instance['vmId'] ?? '')] ?? $devices[strtolower($instance['mdevUuid'] ?? '')]
                     ?? $devices[strtolower($instance['uuid'] ?? '')] ?? null;
             }
             unset($instance);
@@ -159,34 +141,31 @@ function addVmNames(array &$cards, string $runtime): void
     }
 }
 
-function collectStatus(string $sys = '/sys', ?callable $query = null, string $runtime = '/run'): array
+function collectStatus(string $sys = '/sys', ?callable $query = null, string $runtime = '/run', ?callable $intel = null): array
 {
-    $query ??= __NAMESPACE__ . '\\runSmi';
     $cards = pciInventory($sys, "$runtime/udev/data");
     $warnings = [];
     if (!is_readable("$sys/bus/pci/devices")) {
         $warnings[] = 'pci-unavailable';
     }
-    [$code, $output] = $query(['--query-gpu=' . GPU_FIELDS, '--format=csv,noheader,nounits']);
-    $readings = $code === 0 ? parseGpuCsv($output) : [];
-    foreach ($readings as $pci => $reading) {
-        $cards[$pci] = array_replace($cards[$pci] ?? newCard($pci, 'NVIDIA'),
-            array_filter($reading, static function ($value) { return $value !== null; }));
-    }
-    $hasNvidia = in_array('NVIDIA', array_column($cards, 'vendor'), true);
-    if (($hasNvidia || !$cards) && !$readings) {
-        $warnings[] = $code === 127 ? 'smi-missing' : 'smi-unavailable';
-    }
-    if (($hasNvidia || !$cards) && !in_array($code, [126, 127], true)) {
-        [$vgpuCode, $output] = $query(['vgpu', '-q']);
-        $reports = $vgpuCode === 0 ? parseVgpuReport($output) : [];
-        foreach ($reports as $pci => $report) {
-            $cards[$pci] ??= newCard($pci, 'NVIDIA');
-            $cards[$pci]['vgpu'] = $report;
+    $nvidia = [];
+    foreach ($cards as $pci => $card) {
+        if ($card['vendor'] === 'NVIDIA' && in_array($card['driver'], ['nvidia', 'nvidia-open'], true)) {
+            $nvidia[$pci] = true;
+        } elseif ($card['vendor'] === 'Intel' && $card['driver'] === 'i915') {
+            foreach ($card['drmNodes'] as $node) {
+                if (strpos($node, '/dev/dri/card') === 0) {
+                    $intel ??= __NAMESPACE__ . '\\sampleIntel';
+                    $cards[$pci] = array_replace($card, $intel($node));
+                    break;
+                }
+            }
         }
-        if (!$reports) {
-            $warnings[] = 'vgpu-unavailable';
-        }
+        sampleIntelVfs($cards[$pci]);
+    }
+    if ($nvidia) {
+        $query ??= static function ($arguments) { return runTool('nvidia-smi', $arguments, '4s'); };
+        $warnings = array_merge($warnings, collectNvidia($cards, $nvidia, $query));
     }
     foreach ($cards as $card) {
         if ($card['mdevs'] || $card['vfs'] || !empty($card['vgpu']['instances'])) {
