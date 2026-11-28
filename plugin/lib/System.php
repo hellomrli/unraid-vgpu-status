@@ -40,7 +40,7 @@ function scaledAttribute(string $path, int $divisor): ?float
     return $value === null ? null : round($value / $divisor, 2);
 }
 
-function runTool(string $name, array $arguments, string $limit, string $signal = 'TERM'): array
+function runTool(string $name, array $arguments, string $limit, string $signal = 'TERM', bool $withErrors = false): array
 {
     $binary = is_executable("/usr/bin/$name") ? "/usr/bin/$name" : "/usr/local/bin/$name";
     if ($name === 'xpu-smi' && !is_executable($binary)) $binary = '/opt/xpu-smi/bin/xpu-smi';
@@ -52,6 +52,6 @@ function runTool(string $name, array $arguments, string $limit, string $signal =
         return [126, ''];
     }
     $command = array_merge([$timeout, '-s', $signal, '-k', '0.5s', $limit, $binary], $arguments);
-    exec('LC_ALL=C ' . implode(' ', array_map('escapeshellarg', $command)) . ' 2>/dev/null', $lines, $code);
+    exec('LC_ALL=C ' . implode(' ', array_map('escapeshellarg', $command)) . ($withErrors ? ' 2>&1' : ' 2>/dev/null'), $lines, $code);
     return [$code, implode("\n", $lines)];
 }

@@ -9,14 +9,15 @@ const GPU_FIELDS = 'pci.bus_id,name,driver_version,utilization.gpu,memory.used,m
 const GPU_EXTRA_FIELDS = [
     'memBusy' => 'utilization.memory', 'encoder' => 'utilization.encoder', 'decoder' => 'utilization.decoder',
     'coreClock' => 'clocks.current.graphics', 'memClock' => 'clocks.current.memory', 'fanPercent' => 'fan.speed', 'powerLimit' => 'power.limit',
+    'maxCoreClock' => 'clocks.max.graphics', 'maxMemClock' => 'clocks.max.memory',
 ];
 
-function parseGpuCsv(string $output): array
+function parseGpuCsv(string $output, array $extraFields): array
 {
     $cards = [];
     foreach (explode("\n", $output) as $line) {
         $fields = str_getcsv($line, ',', '"', '');
-        if (!in_array(count($fields), [8, 8 + count(GPU_EXTRA_FIELDS)], true) || !($pci = pciAddress($fields[0]))) {
+        if (count($fields) !== 8 + count($extraFields) || !($pci = pciAddress($fields[0]))) {
             continue;
         }
         $cards[$pci] = [
@@ -24,7 +25,7 @@ function parseGpuCsv(string $output): array
             'gpu' => metric($fields[3]), 'memUsed' => metric($fields[4]), 'memTotal' => metric($fields[5]),
             'temperature' => metric($fields[6]), 'power' => metric($fields[7]),
         ];
-        foreach (array_keys(GPU_EXTRA_FIELDS) as $index => $key) {
+        foreach (array_keys($extraFields) as $index => $key) {
             $cards[$pci][$key] = metric($fields[8 + $index] ?? null);
         }
     }
@@ -75,6 +76,10 @@ function parseVgpuReport(string $output): array
                 $reports[$pci]['instances'][$index][$identity[$key]] = reportedText($value);
             } elseif ($section === 'utilization' && isset($utilization[$key])) {
                 $reports[$pci]['instances'][$index][$utilization[$key]] = metric($value);
+            } elseif ($section === 'encoder stats' && in_array($key, ['active sessions', 'average fps'], true)) {
+                $reports[$pci]['instances'][$index][$key === 'active sessions' ? 'encoderSessions' : 'encoderFps'] = metric($value);
+            } elseif ($key === 'frame rate limit' && preg_match('/^(\d+) FPS$/iD', $value, $limit)) {
+                $reports[$pci]['instances'][$index]['frameLimit'] = (int) $limit[1];
             } elseif (in_array($section, ['fb memory usage', 'frame buffer usage', 'framebuffer usage'], true)
                 && in_array($key, ['used', 'total'], true)) {
                 $reports[$pci]['instances'][$index][$key === 'used' ? 'memUsed' : 'memTotal'] = metric($value);
@@ -86,12 +91,23 @@ function parseVgpuReport(string $output): array
 
 function collectNvidia(array &$cards, array $eligible, callable $query): array
 {
-    $format = '--format=csv,noheader,nounits';
-    [$code, $output] = $query(['--query-gpu=' . GPU_FIELDS . ',' . implode(',', GPU_EXTRA_FIELDS), $format]);
-    if ($code === 2 || ($code !== 0 && stripos($output, 'not a valid field') !== false)) {
-        [$code, $output] = $query(['--query-gpu=' . GPU_FIELDS, $format]);
+    $fetch = static function ($fields) use ($query) {
+        return $query(['--query-gpu=' . GPU_FIELDS . ($fields ? ',' . implode(',', $fields) : ''), '--format=csv,noheader,nounits']);
+    };
+    $unsupported = static function ($code, $output) { return $code === 2 || ($code !== 0 && stripos($output, 'not a valid field') !== false); };
+    $extra = GPU_EXTRA_FIELDS;
+    [$code, $output] = $fetch($extra);
+    if ($unsupported($code, $output)) {
+        [$helpCode, $help] = $query(['--help-query-gpu']);
+        $supported = $helpCode === 0 ? array_filter($extra, static function ($field) use ($help) { return strpos($help, '"' . $field . '"') !== false; }) : [];
+        $extra = $supported === $extra ? [] : $supported;
+        [$code, $output] = $fetch($extra);
+        if ($extra && $unsupported($code, $output)) {
+            $extra = [];
+            [$code, $output] = $fetch($extra);
+        }
     }
-    $readings = $code === 0 ? array_intersect_key(parseGpuCsv($output), $eligible) : [];
+    $readings = $code === 0 ? array_intersect_key(parseGpuCsv($output, $extra), $eligible) : [];
     foreach ($readings as $pci => $reading) {
         $cards[$pci] = array_replace($cards[$pci], array_filter($reading, static function ($value) { return $value !== null; }));
     }
@@ -105,5 +121,7 @@ function collectNvidia(array &$cards, array $eligible, callable $query): array
             }
         }
     }
-    return $readings ? [] : [$code === 127 ? 'smi-missing' : 'smi-unavailable'];
+    $reason = $code === 127 ? 'smi-missing' : 'smi-unavailable';
+    foreach (array_keys(array_diff_key($eligible, $readings)) as $pci) $cards[$pci]['sensorNote'] = $reason;
+    return $readings ? [] : [$reason];
 }

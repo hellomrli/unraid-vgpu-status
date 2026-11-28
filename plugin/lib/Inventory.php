@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace VgpuStatus;
 
 require_once __DIR__ . '/Nvidia.php';
+require_once __DIR__ . '/Radeon.php';
 require_once __DIR__ . '/Telemetry.php';
 require_once __DIR__ . '/VirtualResources.php';
 
@@ -141,7 +142,7 @@ function addVmNames(array &$cards, string $runtime): void
     }
 }
 
-function collectStatus(string $sys = '/sys', ?callable $query = null, string $runtime = '/run', ?callable $intel = null): array
+function collectStatus(string $sys = '/sys', ?callable $query = null, string $runtime = '/run', ?callable $intel = null, ?callable $radeon = null): array
 {
     $cards = pciInventory($sys, "$runtime/udev/data");
     $warnings = [];
@@ -152,19 +153,29 @@ function collectStatus(string $sys = '/sys', ?callable $query = null, string $ru
     foreach ($cards as $pci => $card) {
         if ($card['vendor'] === 'NVIDIA' && in_array($card['driver'], ['nvidia', 'nvidia-open'], true)) {
             $nvidia[$pci] = true;
-        } elseif ($card['vendor'] === 'Intel' && $card['driver'] === 'i915') {
-            foreach ($card['drmNodes'] as $node) {
-                if (strpos($node, '/dev/dri/card') === 0) {
-                    $intel ??= __NAMESPACE__ . '\\sampleIntel';
-                    $cards[$pci] = array_replace($card, $intel($node));
-                    break;
-                }
+        } else {
+            $nodes = preg_grep('~^/dev/dri/card\d+$~D', $card['drmNodes']);
+            $node = reset($nodes);
+            $extra = [];
+            if ($card['vendor'] === 'Intel' && $card['driver'] === 'i915') {
+                $intel ??= __NAMESPACE__ . '\\sampleIntel';
+                $cards[$pci] = array_replace($card, $node ? $intel($node) : ['sensorNote' => 'drm-missing']);
+            }
+            if ($card['vendor'] === 'Intel' && in_array($card['driver'], ['i915', 'xe'], true) && !$cards[$pci]['engines']) {
+                $extra = sampleXpuPhysical($pci);
+                if (isset($extra['gpu'])) unset($cards[$pci]['sensorNote']);
+            } elseif ($card['vendor'] === 'AMD' && in_array($card['driver'], ['amdgpu', 'radeon'], true)) {
+                $radeon ??= __NAMESPACE__ . '\\sampleRadeon';
+                $extra = $node ? $radeon($node, $pci) : ['sensorNote' => 'drm-missing'];
+            }
+            foreach ($extra as $key => $value) {
+                if ($key === 'engines' || !isset($cards[$pci][$key])) $cards[$pci][$key] = $value;
             }
         }
         sampleIntelVfs($cards[$pci]);
     }
     if ($nvidia) {
-        $query ??= static function ($arguments) { return runTool('nvidia-smi', $arguments, '4s'); };
+        $query ??= static function ($arguments) { return runTool('nvidia-smi', $arguments, '4s', 'TERM', true); };
         $warnings = array_merge($warnings, collectNvidia($cards, $nvidia, $query));
     }
     foreach ($cards as $card) {

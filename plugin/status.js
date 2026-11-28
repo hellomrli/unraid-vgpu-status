@@ -2,10 +2,20 @@
     'use strict';
 
     const unavailable = '—';
+    const digits = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
     const messages = {
         'pci-unavailable': '无法读取宿主机 PCI 设备列表。',
-        'smi-missing': '未找到 nvidia-smi。NVIDIA 运行指标需要宿主机驱动。',
-        'smi-unavailable': '宿主机已绑定 NVIDIA 驱动，但 nvidia-smi 未返回物理卡指标。',
+        'smi-missing': '未找到 nvidia-smi。请检查宿主机的 NVIDIA 驱动工具。',
+        'smi-unavailable': 'nvidia-smi 没有返回这张卡的读数。可在宿主机运行 nvidia-smi -L 核对设备。',
+        'intel-missing': '未找到 intel_gpu_top。可在 Unraid 的 Apps 安装 Intel GPU TOP，刷新后查看引擎利用率。',
+        'intel-denied': 'intel_gpu_top 无权读取这张卡的性能计数器。',
+        'intel-no-pmu': 'intel_gpu_top 未能打开这张卡的引擎计数器（PMU）。',
+        'intel-no-sample': 'intel_gpu_top 未返回这张卡的有效引擎样本。',
+        'radeon-missing': '未找到 radeontop。可安装 Radeon TOP 补充这张卡的引擎读数。',
+        'radeon-no-sample': 'radeontop 未返回此卡的有效引擎样本。',
+        'xpu-missing': '未找到 xpu-smi，当前仅显示内核提供的读数。支持 XPU-SMI 的 Intel 卡可用它读取整卡负载。',
+        'xpu-no-sample': 'xpu-smi 未返回这张物理卡的设备级读数。',
+        'drm-missing': '没有找到这张卡对应的 DRM 节点，无法按卡采样。',
     };
 
     function element(tag, className, text) {
@@ -16,52 +26,52 @@
     }
 
     function number(value, suffix = '') {
-        return Number.isFinite(value) ? `${value}${suffix}` : null;
+        return Number.isFinite(value) ? `${digits.format(value)}${suffix}` : null;
     }
 
-    function memory(source) {
-        if (source.memUsed != null && source.memTotal != null) return `${source.memUsed} / ${source.memTotal} MiB`;
-        if (source.memUsed != null) return `已用 ${source.memUsed} MiB`;
-        return source.memTotal != null ? `共 ${source.memTotal} MiB` : null;
+    function ratio(value, capacity) {
+        return Number.isFinite(value) && capacity > 0 ? value * 100 / capacity : null;
     }
 
-    function appendFields(box, fields, compact = false) {
-        fields = fields.filter(([, value]) => value != null && value !== '');
-        if (!fields.length) return;
-        if (compact) {
-            box.append(element('div', 'vgs-meta', fields.map(([label, value]) => `${label} ${value}`).join(' · ')));
-            return;
-        }
-        const list = element('dl', 'vgs-fields');
-        for (const [label, value] of fields) {
-            const field = element('div');
-            field.append(element('dt', '', label), element('dd', '', value));
+    function percent(label, value) {
+        return [label, number(value, '%'), value];
+    }
+
+    function memoryReading(label, used, total) {
+        if (!Number.isFinite(used)) return [`${label}容量`, number(total, ' MiB')];
+        if (!Number.isFinite(total)) return [`已用${label}`, number(used, ' MiB')];
+        const scale = total >= 1024 && (used === 0 || used >= 64) ? 1024 : 1;
+        return [`${label} · 已用/总量`, `${number(used / scale)} / ${number(total / scale)} ${scale === 1 ? 'MiB' : 'GiB'}`, ratio(used, total)];
+    }
+
+    function appendFields(box, fields, kind = '') {
+        const list = element('dl', `vgs-readings ${kind}`);
+        for (const [label, value, load] of fields) {
+            if (value == null || value === '') continue;
+            const field = element('div', 'vgs-reading');
+            const reading = element('dd');
+            reading.append(element('b', '', value));
+            if (Number.isFinite(load)) {
+                const bar = element('progress');
+                bar.max = 100;
+                bar.value = Math.max(0, Math.min(100, load));
+                bar.title = `${label} · ${number(load, '%')}`;
+                bar.setAttribute('aria-hidden', 'true');
+                reading.append(bar);
+            }
+            field.append(element('dt', '', label), reading);
             list.append(field);
         }
-        box.append(list);
-    }
-
-    function gauge(label, value, percent) {
-        const box = element('div', 'vgs-gauge');
-        const line = element('div', 'vgs-between');
-        line.append(element('span', 'vgs-muted', label), element('strong', '', value));
-        box.append(line);
-        if (Number.isFinite(percent)) {
-            const bar = element('progress');
-            bar.max = 100;
-            bar.value = Math.max(0, Math.min(100, percent));
-            bar.setAttribute('aria-label', label);
-            box.append(bar);
-        }
-        return box;
+        if (list.childElementCount) box.append(list);
     }
 
     function liveFields(source) {
         return [
-            ['GPU 利用率', number(source.gpu, '%')], ['已用显存', number(source.memUsed, ' MiB')],
-            ['显存带宽利用率', number(source.memory, '%')], ['编码', number(source.encoder, '%')], ['解码', number(source.decoder, '%')],
-            ['引擎平均负载', number(source.engineAverage, '%')], ['计算引擎', number(source.compute, '%')], ['渲染引擎', number(source.render, '%')],
-            ['媒体引擎', number(source.media, '%')], ['复制引擎', number(source.copy, '%')], ['显存容量使用率', number(source.memCapacityPct, '%')],
+            percent('GPU 利用率', source.gpu), ['已用显存', number(source.memUsed, ' MiB'), ratio(source.memUsed, source.memTotal)],
+            percent('显存带宽', source.memory), percent('编码', source.encoder), percent('解码', source.decoder),
+            percent('引擎平均负载', source.engineAverage), percent('计算引擎', source.compute), percent('渲染引擎', source.render),
+            percent('媒体引擎', source.media), percent('复制引擎', source.copy), percent('显存容量使用率', source.memCapacityPct),
+            ['编码会话', number(source.encoderSessions)], ['编码帧率', number(source.encoderFps, ' FPS')],
         ].filter(([, value]) => value != null);
     }
 
@@ -74,7 +84,7 @@
         ];
         for (const [scope, values] of Object.entries(quotas ?? {})) {
             for (const [key, label, unit] of labels) {
-                if (Number.isFinite(values[key])) fields.push([`${scope} ${label}`, number(values[key], unit)]);
+                if (Number.isFinite(values[key])) fields.push([scope === 'VF' || scope === 'mdev' ? label : `${scope} ${label}`, number(values[key], unit)]);
             }
         }
         return fields;
@@ -82,32 +92,39 @@
 
     function resourceRow({title, identity, profile, source, capacityLabel = '显存容量', quotas, metadata}, detailed) {
         const box = element('article', 'vgs-instance');
-        const heading = element('div', 'vgs-between');
-        heading.append(element('strong', '', title));
+        const heading = element('div', 'vgs-instance-head');
+        heading.append(element('strong', 'vgs-instance-name', title));
+        if (identity && identity !== title) heading.append(element('span', 'vgs-id', identity));
         if (profile) heading.append(element('span', 'vgs-badge', profile));
         box.append(heading);
-        if (identity && identity !== title) box.append(element('div', 'vgs-meta', identity));
         const live = liveFields(source);
         if (live.length) {
             box.append(element('div', 'vgs-caption', '实时占用'));
-            appendFields(box, live, !detailed);
+            appendFields(box, live);
         } else {
             box.append(element('div', 'vgs-note', '宿主驱动未报告此实例的实时占用。'));
         }
         const allocation = quotaFields(quotas);
         if (source.memTotal != null) allocation.unshift([capacityLabel, number(source.memTotal, ' MiB')]);
+        if (source.frameLimit != null) allocation.push(['帧率上限', number(source.frameLimit, ' FPS')]);
         if (allocation.length) {
             box.append(element('div', 'vgs-caption', '分配与容量'));
-            appendFields(box, allocation, !detailed);
+            appendFields(box, allocation, 'vgs-allocation');
         }
-        if (detailed) appendFields(box, metadata);
+        if (detailed) appendFields(box, metadata, 'vgs-information');
         return box;
+    }
+
+    function groupTitle(label, count) {
+        const title = element('h4', 'vgs-group', label);
+        title.append(element('span', 'vgs-count', count));
+        return title;
     }
 
     function virtualResources(box, card, detailed, openKeys) {
         const instances = card.vgpu?.instances ?? [];
         const mdevByUuid = new Map(card.mdevs.map(device => [device.uuid.toLowerCase(), device]));
-        if (instances.length) box.append(element('h3', '', `vGPU 实例资源（${instances.length}）`));
+        if (instances.length) box.append(groupTitle('vGPU 实例', instances.length));
         for (const instance of instances) {
             const uuid = (instance.mdevUuid ?? instance.uuid ?? '').toLowerCase();
             const mdev = mdevByUuid.get(uuid);
@@ -120,15 +137,15 @@
                     ['类型 ID', instance.typeId], ['vGPU UUID', instance.uuid], ['mdev UUID', mdev?.uuid ?? instance.mdevUuid], ['父 PCI', mdev?.parent]],
             }, detailed));
         }
-        if (mdevByUuid.size) box.append(element('h3', '', `mdev 实例资源（${mdevByUuid.size}）`));
+        if (mdevByUuid.size) box.append(groupTitle('mdev 实例', mdevByUuid.size));
         for (const device of mdevByUuid.values()) {
             box.append(resourceRow({
-                title: device.vmName ?? device.uuid, identity: `mdev ${device.uuid}`, profile: device.name ?? device.type,
+                title: device.vmName ?? 'mdev', identity: device.uuid, profile: device.name ?? device.type,
                 source: device, quotas: device.quotas, metadata: [['类型 ID', device.type], ['父 PCI', device.parent]],
             }, detailed));
         }
         if (!card.vfs.length) return;
-        box.append(element('h3', '', `SR-IOV VF 资源（${card.vfs.length}）`));
+        box.append(groupTitle('SR-IOV VF', card.vfs.length));
         const folded = element('details', 'vgs-disclosure');
         folded.dataset.vgsKey = `${card.pci}/other-vfs`;
         folded.open = openKeys.has(folded.dataset.vgsKey);
@@ -152,45 +169,64 @@
         }
     }
 
-    function physicalMetrics(box, card, detailed) {
-        const gauges = element('div', 'vgs-gauges');
-        const loads = [['GPU 利用率', card.gpu], ['显存带宽', card.memBusy], ['编码', card.encoder], ['解码', card.decoder],
-            ...Object.entries(card.engines ?? {})];
-        for (const [label, value] of loads) {
-            if (Number.isFinite(value)) gauges.append(gauge(label, number(value, '%'), value));
-        }
-        const vram = memory(card);
-        if (vram) gauges.append(gauge(card.memUsed != null && card.memTotal != null ? '显存（已用 / 总量）' : '显存', vram,
-            card.memTotal > 0 && card.memUsed != null ? 100 * card.memUsed / card.memTotal : null));
-        if (gauges.childElementCount) box.append(gauges);
+    function engineLabel(name) {
+        const names = {'Render/3D': '渲染 / 3D', Blitter: '复制引擎', VideoEnhance: '视频增强', Video: '视频引擎', Compute: '计算引擎',
+            Event: '事件引擎', Vertex: '顶点引擎', Texture: '纹理引擎', 'Texture Cache': '纹理缓存', Sequencer: '着色器调度',
+            'Shader Export': '着色器输出', 'Shader Interpolator': '着色器插值', 'Scan Converter': '扫描转换',
+            'Primitive Assembly': '图元装配', 'Depth Block': '深度单元', 'Color Block': '颜色单元'};
+        const base = name.replace(/\/\d+$/, '');
+        return Object.hasOwn(names, base) ? names[base] + name.slice(base.length).replace('/', ' ') : name;
+    }
 
-        const fields = [
-            ['温度', number(card.temperature, ' °C')], ['功耗', number(card.power, ' W')], ['核心频率', number(card.coreClock, ' MHz')],
-            ['显存频率', number(card.memClock, ' MHz')], ['风扇', number(card.fanRpm, ' RPM')], ['风扇转速比', number(card.fanPercent, '%')],
-            ['RC6 休眠率', number(card.rc6, '%')],
-        ];
+    function physicalMetrics(box, card, detailed, openKeys) {
+        const engines = Object.entries(card.engines ?? {}).filter(([, value]) => Number.isFinite(value));
+        const primary = Number.isFinite(card.gpu) ? percent('GPU 利用率', card.gpu)
+            : engines.length ? percent(engineLabel(engines[0][0]), engines[0][1]) : [];
+        appendFields(box, [primary, ['温度', number(card.temperature, ' °C')], ['功耗', number(card.power, ' W'), ratio(card.power, card.powerLimit)]], 'vgs-headline');
+        const fields = [memoryReading('显存', card.memUsed, card.memTotal), percent('显存带宽', card.memBusy),
+            ['核心频率', number(card.coreClock, ' MHz'), ratio(card.coreClock, card.maxCoreClock)],
+            ['显存频率', number(card.memClock, ' MHz'), ratio(card.memClock, card.maxMemClock)],
+            percent('编码', card.encoder), percent('解码', card.decoder),
+            ['风扇转速', number(card.fanRpm, ' RPM'), ratio(card.fanRpm, card.fanMaxRpm)], percent('风扇转速比', card.fanPercent),
+            ['核心电压', number(card.voltage, ' V')], percent('显存容量使用率', card.memCapacityPct),
+            ...engines.slice(Number.isFinite(card.gpu) ? 0 : 1).map(([name, value]) => percent(engineLabel(name), value)),
+            memoryReading('GTT', card.gttUsed, card.gttTotal), percent('RC6 休眠率', card.rc6), ['中断', number(card.interrupts, ' 次/s')],
+            ['系统 IMC 读', number(card.imcRead, ' MiB/s')], ['系统 IMC 写', number(card.imcWrite, ' MiB/s')],
+            ['请求频率', number(card.requestedClock, ' MHz')], ['功耗上限', number(card.powerLimit, ' W')],
+            [card.link ? 'PCIe 链路' : 'PCIe 上限', card.link ?? card.maxLink]];
+        const technical = [['PCI 地址', card.pci], ['宿主驱动', [card.driver, card.driverVersion].filter(Boolean).join(' · ')],
+            ['DRM 节点', (card.drmNodes ?? []).join('、')], ['IOMMU 组', card.iommuGroup], ['PCIe 上限', card.maxLink],
+            ['最高核心频率', number(card.maxCoreClock, ' MHz')], ['最高显存频率', number(card.maxMemClock, ' MHz')],
+            ['硬件引擎', (card.engineNames ?? []).join('、')]];
         for (const [name, clocks] of Object.entries(card.gtClocks ?? {})) {
-            fields.push([`${name} 实际频率`, number(clocks.actual, ' MHz')]);
-            if (detailed || clocks.actual == null) fields.push([`${name} 请求频率`, number(clocks.requested, ' MHz')]);
-            if (detailed || (clocks.actual == null && clocks.requested == null)) {
-                fields.push([`${name} 频率下限`, number(clocks.min, ' MHz')], [`${name} 频率上限`, number(clocks.max, ' MHz')]);
-            }
+            fields.push([`${name} 实际频率`, number(clocks.actual, ' MHz'), ratio(clocks.actual, clocks.max)]);
+            (detailed || clocks.actual == null ? fields : technical).push([`${name} 请求频率`, number(clocks.requested, ' MHz')]);
+            const limits = clocks.actual == null && clocks.requested == null ? fields : technical;
+            limits.push([`${name} 频率下限`, number(clocks.min, ' MHz')], [`${name} 频率上限`, number(clocks.max, ' MHz')]);
         }
-        const states = {active: '活动', suspended: '挂起', suspending: '正在挂起', resuming: '正在唤醒'};
-        fields.push(['电源状态', states[card.runtimeState]], ['PCIe 链路', card.link]);
-        const nodes = card.drmNodes ?? [];
-        if (detailed) {
-            fields.push(['DRM 节点', nodes.join('、')], ['IOMMU 组', card.iommuGroup], ['PCIe 上限', card.maxLink],
-                ['功耗上限', number(card.powerLimit, ' W')]);
-        } else {
-            fields.push(['渲染节点', nodes.filter(node => node.startsWith('/dev/dri/renderD')).join('、')]);
+        if (!engines.length && card.engineNames?.length) fields.push(['硬件引擎', number(card.engineNames.length, ' 个')]);
+        appendFields(box, fields);
+
+        const node = card.drmNodes?.find(path => /^\/dev\/dri\/card\d+$/.test(path));
+        const hasLoad = [card.gpu, card.encoder, card.decoder, card.memBusy].some(Number.isFinite) || engines.length > 0;
+        const note = messages[card.sensorNote] ?? (!hasLoad ? '此卡未报告利用率。设备参数和分配配额不是实时占用。' : null);
+        if (note && (!hasLoad || detailed)) box.append(element('p', 'vgs-note', note));
+        const info = element('details', 'vgs-disclosure');
+        info.dataset.vgsKey = `${card.pci}/device`;
+        info.open = openKeys.has(info.dataset.vgsKey);
+        info.append(element('summary', '', '设备与采集信息'));
+        appendFields(info, technical, 'vgs-information');
+        if (note && hasLoad && !detailed) info.append(element('p', 'vgs-note', note));
+        if (card.sensorNote && node) {
+            const command = card.driver === 'i915' ? `intel_gpu_top -d drm:${node}`
+                : ['amdgpu', 'radeon'].includes(card.driver) ? `radeontop -p ${node} -d - -l 1` : null;
+            if (command) info.append(element('div', 'vgs-note', '在宿主机终端核对这张卡：'), element('code', '', command));
         }
-        if (detailed || !Object.keys(card.engines ?? {}).length) fields.push(['硬件引擎', (card.engineNames ?? []).join('、')]);
-        appendFields(box, fields, !detailed);
-        if (detailed && card.driver === 'i915' && !Object.keys(card.engines ?? {}).length) {
-            const device = nodes.find(node => node.startsWith('/dev/dri/card'));
-            if (device) box.append(element('p', 'vgs-note', `此卡没有返回引擎利用率。可在宿主机运行 intel_gpu_top -d drm:${device} 检查性能计数器是否可用。`));
+        if (card.driver === 'xe' && card.sensorNote) info.append(element('code', '', `xpu-smi stats -d ${card.pci} -j`));
+        if (card.vfs.length && ['i915', 'xe'].includes(card.driver)) {
+            info.append(element('div', 'vgs-note', '支持 XPU-SMI 的设备可在宿主机核对逐 VF 读数：'), element('code', '', `xpu-smi vgpu -d ${card.pci} --stats -j`));
         }
+        box.append(info);
     }
 
     function disclosure(key, title, headers, rows, openKeys) {
@@ -216,25 +252,27 @@
         return block;
     }
 
-    function gpuCard(card, detailed, openKeys) {
+    function gpuCard(card, index, detailed, openKeys) {
         const box = element('section', 'vgs-card');
-        const heading = element('div', 'vgs-between');
-        heading.append(element('strong', 'vgs-name', card.name));
+        const heading = element('div', 'vgs-head');
+        const glyph = element('span', 'vgs-glyph');
+        glyph.setAttribute('aria-hidden', 'true');
+        const title = element('div', 'vgs-title');
+        const kicker = element('div', 'vgs-kicker');
+        kicker.append(element('b', '', `GPU ${String(index + 1).padStart(2, '0')}`), element('span', '', '物理总览'));
+        title.append(kicker, element('h3', 'vgs-name', card.name));
+        const states = {active: '活动', suspended: '挂起', suspending: '正在挂起', resuming: '正在唤醒'};
+        const rail = element('div', 'vgs-rail');
+        for (const value of [card.driver, states[card.runtimeState]]) if (value) rail.append(element('span', '', value));
         const report = card.vgpu;
         const instances = report?.instances ?? [];
-        if (report?.active != null) {
-            heading.append(element('span', 'vgs-badge', `活跃 vGPU：${report.active}`));
-        }
-        if (card.mdevs.length || card.profiles.length) {
-            heading.append(element('span', 'vgs-badge', `已创建 mdev：${card.mdevs.length}`));
-        }
-        const info = [card.vendor, card.pci, card.driver, card.driverVersion].filter(Boolean);
-        if (card.vfTotal > 0) info.push(card.vfEnabled != null ? `SR-IOV VF：${card.vfEnabled} / ${card.vfTotal}` : `支持 ${card.vfTotal} 个 VF`);
-        box.append(heading, element('div', 'vgs-meta', info.join(' · ')));
-        const total = element('section', 'vgs-total');
-        total.append(element('h3', '', '物理 GPU 总览'));
-        physicalMetrics(total, card, detailed);
-        box.append(total);
+        if (report?.active != null) rail.append(element('span', '', `活跃 vGPU ${report.active}`));
+        if (card.mdevs.length || card.profiles.length) rail.append(element('span', '', `已创建 mdev ${card.mdevs.length}`));
+        if (card.vfTotal > 0) rail.append(element('span', '', card.vfEnabled != null ? `已启用 VF ${card.vfEnabled} / ${card.vfTotal}` : `支持 ${card.vfTotal} 个 VF`));
+        if (rail.childElementCount) title.append(rail);
+        heading.append(glyph, title);
+        box.append(heading);
+        physicalMetrics(box, card, detailed, openKeys);
         virtualResources(box, card, detailed, openKeys);
         if (report?.active != null && report.active !== instances.length) {
             box.append(element('div', 'vgs-note', `驱动返回 ${instances.length} 条实例明细，活跃数以驱动报告为准。`));
@@ -273,17 +311,17 @@
             if (busy || document.hidden || !root.isConnected) return;
             busy = refresh.disabled = true;
             const controller = new AbortController();
-            const deadline = setTimeout(() => controller.abort(), 15000);
+            const deadline = setTimeout(() => controller.abort(), 30000);
             try {
                 const response = await fetch('/plugins/vgpu-status/status.php', {cache: 'no-store', signal: controller.signal});
                 if (!response.ok) throw new Error('status');
                 const snapshot = await response.json();
                 const content = document.createDocumentFragment();
                 const openKeys = new Set(Array.from(body.querySelectorAll('details[open]'), item => item.dataset.vgsKey));
-                for (const card of snapshot.gpus) content.append(gpuCard(card, detailed, openKeys));
+                snapshot.gpus.forEach((card, index) => content.append(gpuCard(card, index, detailed, openKeys)));
                 if (!snapshot.gpus.length) content.append(element('p', 'vgs-note', '未检测到由宿主机驱动接管的显卡。未绑定驱动或整卡直通的设备不会显示。'));
                 for (const warning of snapshot.warnings) {
-                    if (messages[warning]) content.append(element('p', 'vgs-warning', messages[warning]));
+                    if (messages[warning] && !snapshot.gpus.some(card => card.sensorNote === warning)) content.append(element('p', 'vgs-warning', messages[warning]));
                 }
                 body.replaceChildren(content);
                 lastTime = new Date(snapshot.collectedAt).toLocaleTimeString();
