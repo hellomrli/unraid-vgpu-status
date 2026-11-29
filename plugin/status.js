@@ -7,14 +7,11 @@
         'pci-unavailable': '无法读取宿主机 PCI 设备列表。',
         'smi-missing': '未找到 nvidia-smi。请检查宿主机的 NVIDIA 驱动工具。',
         'smi-unavailable': 'nvidia-smi 没有返回这张卡的读数。可在宿主机运行 nvidia-smi -L 核对设备。',
-        'intel-missing': '未找到 intel_gpu_top。可在 Unraid 的 Apps 安装 Intel GPU TOP，刷新后查看引擎利用率。',
-        'intel-denied': 'intel_gpu_top 无权读取这张卡的性能计数器。',
-        'intel-no-pmu': 'intel_gpu_top 未能打开这张卡的引擎计数器（PMU）。',
-        'intel-no-sample': 'intel_gpu_top 未返回这张卡的有效引擎样本。',
+        'intel-denied': '当前采集进程无权读取这张卡的驱动性能计数器。',
+        'intel-no-pmu': '宿主机没有暴露可明确归属这张卡的 GPU 性能计数器。',
+        'intel-no-sample': '驱动未返回有效的引擎计数器样本。',
         'radeon-missing': '未找到 radeontop。可安装 Radeon TOP 补充这张卡的引擎读数。',
         'radeon-no-sample': 'radeontop 未返回此卡的有效引擎样本。',
-        'xpu-missing': '未找到 xpu-smi，当前仅显示内核提供的读数。支持 XPU-SMI 的 Intel 卡可用它读取整卡负载。',
-        'xpu-no-sample': 'xpu-smi 未返回这张物理卡的设备级读数。',
         'drm-missing': '没有找到这张卡对应的 DRM 节点，无法按卡采样。',
     };
 
@@ -72,6 +69,7 @@
             percent('引擎平均负载', source.engineAverage), percent('计算引擎', source.compute), percent('渲染引擎', source.render),
             percent('媒体引擎', source.media), percent('复制引擎', source.copy), percent('显存容量使用率', source.memCapacityPct),
             ['编码会话', number(source.encoderSessions)], ['编码帧率', number(source.encoderFps, ' FPS')],
+            ...Object.entries(source.engines ?? {}).map(([name, value]) => percent(`${engineLabel(name)} · VF 时间片`, value)),
         ].filter(([, value]) => value != null);
     }
 
@@ -170,6 +168,8 @@
     }
 
     function engineLabel(name) {
+        const scoped = name.match(/^((?:PF )?GT\d+) (.+)$/);
+        if (scoped) return `${scoped[1]} ${engineLabel(scoped[2])}`;
         const names = {'Render/3D': '渲染 / 3D', Blitter: '复制引擎', VideoEnhance: '视频增强', Video: '视频引擎', Compute: '计算引擎',
             Event: '事件引擎', Vertex: '顶点引擎', Texture: '纹理引擎', 'Texture Cache': '纹理缓存', Sequencer: '着色器调度',
             'Shader Export': '着色器输出', 'Shader Interpolator': '着色器插值', 'Scan Converter': '扫描转换',
@@ -180,6 +180,8 @@
 
     function physicalMetrics(box, card, detailed, openKeys) {
         const engines = Object.entries(card.engines ?? {}).filter(([, value]) => Number.isFinite(value));
+        const render = engines.findIndex(([name]) => /(?:^| )Render\/3D(?:\/|$)/.test(name));
+        if (render > 0 && !Number.isFinite(card.gpu)) engines.unshift(...engines.splice(render, 1));
         const primary = Number.isFinite(card.gpu) ? percent('GPU 利用率', card.gpu)
             : engines.length ? percent(engineLabel(engines[0][0]), engines[0][1]) : [];
         appendFields(box, [primary, ['温度', number(card.temperature, ' °C')], ['功耗', number(card.power, ' W'), ratio(card.power, card.powerLimit)]], 'vgs-headline');
@@ -191,13 +193,14 @@
             ['核心电压', number(card.voltage, ' V')], percent('显存容量使用率', card.memCapacityPct),
             ...engines.slice(Number.isFinite(card.gpu) ? 0 : 1).map(([name, value]) => percent(engineLabel(name), value)),
             memoryReading('GTT', card.gttUsed, card.gttTotal), percent('RC6 休眠率', card.rc6), ['中断', number(card.interrupts, ' 次/s')],
+            ...Object.entries(card.gtRc6 ?? {}).map(([gt, value]) => percent(`${gt} RC6 休眠率`, value)),
             ['系统 IMC 读', number(card.imcRead, ' MiB/s')], ['系统 IMC 写', number(card.imcWrite, ' MiB/s')],
             ['请求频率', number(card.requestedClock, ' MHz')], ['功耗上限', number(card.powerLimit, ' W')],
             [card.link ? 'PCIe 链路' : 'PCIe 上限', card.link ?? card.maxLink]];
         const technical = [['PCI 地址', card.pci], ['宿主驱动', [card.driver, card.driverVersion].filter(Boolean).join(' · ')],
             ['DRM 节点', (card.drmNodes ?? []).join('、')], ['IOMMU 组', card.iommuGroup], ['PCIe 上限', card.maxLink],
             ['最高核心频率', number(card.maxCoreClock, ' MHz')], ['最高显存频率', number(card.maxMemClock, ' MHz')],
-            ['硬件引擎', (card.engineNames ?? []).join('、')]];
+            ['硬件引擎', (card.engineNames ?? []).join('、')], ['直接采样的 PMU', card.pmuName]];
         for (const [name, clocks] of Object.entries(card.gtClocks ?? {})) {
             fields.push([`${name} 实际频率`, number(clocks.actual, ' MHz'), ratio(clocks.actual, clocks.max)]);
             (detailed || clocks.actual == null ? fields : technical).push([`${name} 请求频率`, number(clocks.requested, ' MHz')]);
@@ -217,14 +220,11 @@
         info.append(element('summary', '', '设备与采集信息'));
         appendFields(info, technical, 'vgs-information');
         if (note && hasLoad && !detailed) info.append(element('p', 'vgs-note', note));
-        if (card.sensorNote && node) {
-            const command = card.driver === 'i915' ? `intel_gpu_top -d drm:${node}`
-                : ['amdgpu', 'radeon'].includes(card.driver) ? `radeontop -p ${node} -d - -l 1` : null;
-            if (command) info.append(element('div', 'vgs-note', '在宿主机终端核对这张卡：'), element('code', '', command));
+        if (card.sensorNote && node && ['amdgpu', 'radeon'].includes(card.driver)) {
+            info.append(element('div', 'vgs-note', '在宿主机终端核对这张卡：'), element('code', '', `radeontop -p ${node} -d - -l 1`));
         }
-        if (card.driver === 'xe' && card.sensorNote) info.append(element('code', '', `xpu-smi stats -d ${card.pci} -j`));
-        if (card.vfs.length && ['i915', 'xe'].includes(card.driver)) {
-            info.append(element('div', 'vgs-note', '支持 XPU-SMI 的设备可在宿主机核对逐 VF 读数：'), element('code', '', `xpu-smi vgpu -d ${card.pci} --stats -j`));
+        if (card.sensorNote && ['i915', 'xe'].includes(card.driver)) {
+            info.append(element('div', 'vgs-note', '宿主机已注册的性能计数设备：'), element('code', '', 'ls /sys/bus/event_source/devices/'));
         }
         box.append(info);
     }

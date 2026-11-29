@@ -43,6 +43,7 @@ function scaledAttribute(string $path, int $divisor): ?float
 function runTool(string $name, array $arguments, string $limit, string $signal = 'TERM', bool $withErrors = false): array
 {
     $binary = is_executable("/usr/bin/$name") ? "/usr/bin/$name" : "/usr/local/bin/$name";
+    if ($name === 'intel-pmu') $binary = '/usr/local/libexec/vgpu-status/intel-pmu';
     if ($name === 'xpu-smi' && !is_executable($binary)) $binary = '/opt/xpu-smi/bin/xpu-smi';
     if (!is_executable($binary)) {
         return [127, ''];

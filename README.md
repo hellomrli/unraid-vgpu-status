@@ -29,7 +29,7 @@ https://github.com/hellomrli/unraid-vgpu-status/releases/latest/download/vgpu-st
 
 | 数据源 | 显示内容 |
 | --- | --- |
-| Intel `i915` / `xe` | 从 sysfs 读取各 GT 频率。`i915` 使用 `intel_gpu_top` 按 DRM 节点采样各引擎、RC6、核心频率、GPU 功耗和中断；如果提供系统内存控制器读写值，标作「系统 IMC」，不当作该 GPU 的 PCIe 吞吐量。`xe` 或 `i915` 没有引擎样本时，在支持的设备上还可从 `xpu-smi stats -d <物理卡 PCI> -j` 读取设备级负载、已用显存、温度等，不把单个 tile 或 VF 当作整卡。 |
+| Intel `i915` / `xe` | 内置采集器通过 Linux `perf_event_open` 直接采样驱动的性能计数器（PMU）。`i915` 按引擎报告忙碌时间、按驱动能力报告 RC6、频率和中断；可明确归属的集显还能读取 GPU 能耗和系统 IMC 读写。`xe` 从指定设备的 DRM 接口枚举 GT 和引擎，读取其活动 / 总时钟计数。两者均保留 sysfs 频率和传感器；不需要 Intel GPU TOP、`perf` 命令或 PHP FFI。 |
 | AMD `amdgpu` / `radeon` | 内核提供的 GPU / 显存带宽利用率、显存和 GTT、核心 / 显存频率、温度、功耗、核心电压和风扇等无需额外工具。若安装支持 `-p` 的 `radeontop`，按 DRM 节点补充纹理、顶点、着色器、深度、编解码等该卡实际报告的读数。 |
 | 宿主机绑定 NVIDIA 驱动的卡 | 使用 `nvidia-smi` 按 PCI 地址读取驱动版本、GPU / 显存带宽 / 编解码利用率、显存、频率、温度、功耗和风扇等。没有这种卡时不调用 `nvidia-smi`，也不显示 NVIDIA 提示。`nouveau` 使用内核数据。 |
 | NVIDIA vGPU Manager | 仅在 `nvidia-smi vgpu -q` 为该卡返回有效报告时显示 vGPU 数和实例。字段包括虚拟机、配置、ID / UUID、帧缓冲、引擎利用率、编码会话 / 实际编码帧率、客户机驱动和授权。配置的帧率上限不是实际帧率。普通 NVIDIA 卡不会显示空的 vGPU 栏。 |
@@ -38,21 +38,25 @@ https://github.com/hellomrli/unraid-vgpu-status/releases/latest/download/vgpu-st
 
 **每实例数据取决于虚拟化驱动。** NVIDIA vGPU 使用该实例自己的帧缓冲和利用率报告；只有 UUID 明确匹配才与同卡的 mdev 合并显示。SR-IOV 使用各自 VF 的 PCI 设备计数器，不读取物理卡的数值填充 VF。若驱动暴露 Intel `i915` 的每 VF / GT 配额、`xe` 的每 VF 显存配额，或 GVT-g 的 mdev 配置，也会显示。GGTT / GM 配额是图形地址空间，不是实时显存用量。如果直通后的 VF 只在客户机里提供利用率，面板会标明宿主驱动未报告，而不是显示 `0%`。VF、它承载的 mdev 和驱动报告不能直接相加。
 
-在支持 Intel XPU-SMI 的宿主上，若 `xpu-smi vgpu -d <物理卡PCI地址> --stats -j` 能返回 VF 统计，插件还会按 VF 的 PCI 地址显示计算、渲染、媒体、复制引擎和显存容量使用率。该工具是可选的，普通 Intel 核显不保证支持；它返回的显存百分比不会被当成显存带宽或换算成猜测的 MiB 数。
+**Intel 直接采样的范围**：内置采集器在约 250 毫秒内取两次读数。`i915` 引擎利用率是忙碌纳秒增量 / 计数器实际运行纳秒增量。`xe` 同组读取同一 GT、引擎和 PCI 功能的 `engine-active-ticks` 与 `engine-total-ticks`；驱动支持 `function` 选择器时，按物理卡的 `virtfnN` 把功能 `N+1` 的数据归到对应 VF。此时 `PF` 是宿主功能，不代表所有 VF 总和；“VF 时间片”是该引擎在分给此 VF 的时间内的忙碌比例，不是其占整卡的百分比。未获得可用分母不显示读数。没有逐 VF 事件的 `i915` 不会把物理引擎负载填到 VF。
+
+支持 Intel XPU-SMI 的设备仍可用 `xpu-smi` 补充设备级读数或每个 VF 的显存容量使用率等。它是可选项，普通 Intel 核显不保证支持；返回的显存百分比不会被当成显存带宽，也不会换算成猜测的 MiB 数。
 
 **三种数字不是一回事：**“活跃 vGPU”来自 NVIDIA 宿主驱动；“已创建 mdev”表示内核中存在的设备，不保证客户机正在使用它；“当前可创建”是特定父设备、特定配置在采样时的可用数。共享同一显存和硬件资源的配置不能相加。VF 也不等于活跃 vGPU。
 
 ## 前提与排查
 
 - 完整的 NVIDIA 实例指标要求宿主机已安装与硬件匹配的 **NVIDIA vGPU Manager**。先在 **Unraid 宿主机**（不是虚拟机或容器）运行 `nvidia-smi` 和 `nvidia-smi vgpu -q`。普通 NVIDIA 驱动通常只能提供物理卡指标；整卡绑定 `vfio-pci` 后宿主机也可能读不到运行指标。
-- **只有设备信息、没有利用率，不代表是设置错了。** 展开该卡的「设备与采集信息」。对于 `i915`，在 Apps 安装 **Intel GPU TOP** 后，用 `intel_gpu_top -L` 和面板给出的 `intel_gpu_top -d drm:/dev/dri/cardN` 在宿主机核对；找不到引擎或权限不足会分别提示。AMD 如需更细的引擎读数，可安装 **Radeon TOP** 后按该卡节点检查。不要为了缺少读数而关闭宿主机安全限制；没有 NVIDIA 卡也不需要装 NVIDIA 工具。
+- **只有设备信息、没有利用率，不代表是设置错了。** 在宿主机运行 `ls /sys/bus/event_source/devices/`，核对有没有 `i915`、`i915_<PCI 地址>` 或 `xe_<PCI 地址>`（地址中的冒号换为下划线）。插件只用能明确归属到此卡的 PMU。若内核未注册计数器、没有导出相应事件，或 WebGUI 没有读取权限，仍会展示已有传感器和配额。不要为了显示负载关闭宿主机安全限制。AMD 如需更细的引擎读数，可安装 Radeon TOP。
 - 缺失指标自动隐藏；驱动明确报告的 `0%`、`0 RPM` 或零个实例仍然显示。只有部分设备提供某个字段时，设备表中的其余单元格用 `—` 表示未知。核显未报告专用显存时不会用系统内存冒充显存。
 - mdev 与 VF 来自 `/sys/bus/mdev/devices/` 和 `/sys/bus/pci/devices/`；名称匹配只读取 `/run/libvirt/qemu/*.xml` 中的运行状态，libvirt 不可用不影响其余指标。AMD / Intel 不依赖额外工具，也不保证提供 NVIDIA 式的每实例利用率。
 - 页面默认每 10 秒刷新，标签页隐藏时暂停轮询。多个页面可复用 `/run/vgpu-status/` 中 5 秒内的快照；不会持续写启动盘，也没有后台采集进程。需要排查时，可执行 `php /usr/local/emhttp/plugins/vgpu-status/status.php` 查看采集的 JSON。
 
 ## 从源码构建
 
-在开发机上运行 `python3 scripts/build.py` 生成 `dist/vgpu-status.plg`。`plugin/` 包含 WebGUI 页面、PHP 采集器和静态资源。清单使用 Unraid 原生 `FILE` / `INLINE` 机制，并包含各文件的校验值。
+开发机需要 Python 3 和官方 [Zig 0.15.2](https://ziglang.org/download/#release-0.15.2) 工具链。将 `zig` 加入 `PATH`（或用 `ZIG` 指定可执行文件）后运行 `python3 scripts/build.py`。构建会将 `native/intel-pmu.c` 静态编译为 x86-64 Linux 程序，并与 `plugin/` 的 WebGUI 文件一起内嵌进 `dist/vgpu-status.plg`。Unraid 用原生 `Type="base64"` 安装二进制；不在宿主机编译、下载额外运行时或启动后台进程。
+
+采集器的 `xe-engines <DRM 节点>` 返回 GT、引擎类和实例号；`sample <PMU 类型>/<CPU>/<十六进制事件>[:<配对事件>] ...` 在同一窗口读取各组，按输入序号输出「序号、计数增量、实际运行纳秒、配对计数增量」。未成功读取的组不输出。不需要手写事件号：PHP 会从该设备的 PMU `events/` 和 `format/` 读取配置。
 
 `main` 分支和拉取请求在 GitHub Actions 上从源码重新构建并校验安装包。维护者发布时，更新 `scripts/build.py` 中的 `VERSION` 与变更说明，重建并提交 `dist/vgpu-status.plg` 后推送同版本的 `v<版本>` 标签。标签构建通过后，Actions 会将该次云构建的 `.plg` 和 SHA-256 文件一起发布到 GitHub Releases；版本不匹配不会发布。
 

@@ -99,70 +99,6 @@ function collectSensors(array &$card, string $device): void
     }
 }
 
-function lastIntelSample(string $output): array
-{
-    $depth = $count = $start = $lastStart = $lastLength = 0;
-    $quoted = false;
-    for ($offset = 0, $length = strlen($output); $offset < $length; $offset++) {
-        $char = $output[$offset];
-        if ($quoted && $char === '\\') {
-            $offset++;
-        } elseif ($char === '"') {
-            $quoted = !$quoted;
-        } elseif (!$quoted && $char === '{') {
-            if ($depth++ === 0) $start = $offset;
-        } elseif (!$quoted && $char === '}' && $depth > 0 && --$depth === 0) {
-            $lastStart = $start;
-            $lastLength = $offset - $start + 1;
-            $count++;
-        }
-    }
-    $sample = json_decode(substr($output, $lastStart, $lastLength), true);
-    if (!is_array($sample)) return [];
-    $period = $sample['period'] ?? [];
-    if ($count < 2 && (($period['unit'] ?? '') !== 'ms' || !is_numeric($period['duration'] ?? null) || $period['duration'] < 200)) return [];
-    return $sample;
-}
-
-function intelReadings(string $output): array
-{
-    $sample = lastIntelSample($output);
-    $readings = [];
-    foreach ($sample['engines'] ?? [] as $name => $engine) {
-        if (is_numeric($engine['busy'] ?? null) && $engine['busy'] >= 0 && $engine['busy'] <= 100) {
-            $readings['engines'][$name] = round((float) $engine['busy'], 1);
-        }
-    }
-    foreach ([['rc6', 'rc6', 'value', '%'], ['coreClock', 'frequency', 'actual', 'MHz'], ['requestedClock', 'frequency', 'requested', 'MHz'],
-        ['power', 'power', 'GPU', 'W'], ['power', 'power', 'value', 'W'], ['interrupts', 'interrupts', 'count', 'irq/s'],
-        ['imcRead', 'imc-bandwidth', 'reads', 'MiB/s'], ['imcWrite', 'imc-bandwidth', 'writes', 'MiB/s']] as [$key, $group, $field, $unit]) {
-        $value = $sample[$group][$field] ?? null;
-        if (is_numeric($value) && $value >= 0 && ($sample[$group]['unit'] ?? $unit) === $unit) {
-            $readings[$key] ??= round((float) $value, 2);
-        }
-    }
-    return $readings;
-}
-
-function sampleIntel(string $node, ?callable $query = null): array
-{
-    $query ??= static function ($args) { return runTool('intel_gpu_top', $args, '1.8s', 'INT', true); };
-    $args = ['-J', '-s', '250', '-d', 'drm:' . $node];
-    [$code, $output] = $query(array_merge($args, ['-n', '2']));
-    if ($code !== 0 && preg_match('/(?:invalid|unknown|unrecognized) option/i', $output)) {
-        [$code, $output] = $query($args);
-    }
-    $readings = in_array($code, [0, 124, 137], true) ? intelReadings($output) : [];
-    if (empty($readings['engines'])) {
-        $reason = 'intel-no-sample';
-        if ($code === 127) $reason = 'intel-missing';
-        elseif (preg_match('/permission denied|operation not permitted/i', $output)) $reason = 'intel-denied';
-        elseif (preg_match('/failed to (detect engines|initialize PMU)/i', $output)) $reason = 'intel-no-pmu';
-        $readings['sensorNote'] = $reason;
-    }
-    return $readings;
-}
-
 function sampleXpuPhysical(string $pci, ?callable $query = null): array
 {
     $query ??= static function ($args) { return runTool('xpu-smi', $args, '3s'); };
@@ -180,5 +116,5 @@ function sampleXpuPhysical(string $pci, ?callable $query = null): array
             $readings[$key] = round((float) $value, 2);
         }
     }
-    return $readings ?: ['sensorNote' => $code === 127 ? 'xpu-missing' : 'xpu-no-sample'];
+    return $readings;
 }

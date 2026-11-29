@@ -6,6 +6,7 @@ namespace VgpuStatus;
 require_once __DIR__ . '/Nvidia.php';
 require_once __DIR__ . '/Radeon.php';
 require_once __DIR__ . '/Telemetry.php';
+require_once __DIR__ . '/IntelPmu.php';
 require_once __DIR__ . '/VirtualResources.php';
 
 function newCard(string $pci, string $vendor, ?string $name = null): array
@@ -157,13 +158,17 @@ function collectStatus(string $sys = '/sys', ?callable $query = null, string $ru
             $nodes = preg_grep('~^/dev/dri/card\d+$~D', $card['drmNodes']);
             $node = reset($nodes);
             $extra = [];
-            if ($card['vendor'] === 'Intel' && $card['driver'] === 'i915') {
-                $intel ??= __NAMESPACE__ . '\\sampleIntel';
-                $cards[$pci] = array_replace($card, $node ? $intel($node) : ['sensorNote' => 'drm-missing']);
-            }
-            if ($card['vendor'] === 'Intel' && in_array($card['driver'], ['i915', 'xe'], true) && !$cards[$pci]['engines']) {
-                $extra = sampleXpuPhysical($pci);
-                if (isset($extra['gpu'])) unset($cards[$pci]['sensorNote']);
+            if ($card['vendor'] === 'Intel' && in_array($card['driver'], ['i915', 'xe'], true)) {
+                $pmu = sampleIntelPmu($card, $cards, $sys, $intel);
+                foreach ($card['vfs'] as $index => $vf) {
+                    if (isset($pmu['vfEngines'][$vf['pci']])) $cards[$pci]['vfs'][$index]['engines'] = $pmu['vfEngines'][$vf['pci']];
+                }
+                unset($pmu['vfEngines']);
+                $cards[$pci] = array_replace_recursive($cards[$pci], $pmu);
+                if (!$cards[$pci]['engines'] || ($card['driver'] === 'xe' && $card['vfs'])) {
+                    $extra = sampleXpuPhysical($pci);
+                    if (isset($extra['gpu'])) unset($cards[$pci]['sensorNote']);
+                }
             } elseif ($card['vendor'] === 'AMD' && in_array($card['driver'], ['amdgpu', 'radeon'], true)) {
                 $radeon ??= __NAMESPACE__ . '\\sampleRadeon';
                 $extra = $node ? $radeon($node, $pci) : ['sensorNote' => 'drm-missing'];

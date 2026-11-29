@@ -27,22 +27,40 @@ jobs:
           for file in plugin/*.php plugin/lib/*.php plugin/*.page; do php -l "$file"; done
           node --check plugin/status.js
           php plugin/status.php | jq -e '(.gpus | type) == "array" and (.warnings | type) == "array"'
+      - name: Install pinned native build toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --connect-timeout 15 --max-time 180 --retry 3 --retry-all-errors https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz -o zig.tar.xz
+          echo '02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239  zig.tar.xz' | sha256sum --check
+          tar -xf zig.tar.xz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.15.2" >> "$GITHUB_PATH"
       - name: Build and verify the installable plugin
         run: |
           python3 scripts/build.py
           git diff --exit-code -- dist/vgpu-status.plg
           python3 - <<'PY'
+          import base64
           import hashlib
           import os
+          from pathlib import Path
+          import subprocess
           import xml.etree.ElementTree as ET
 
           plugin = ET.parse('dist/vgpu-status.plg').getroot()
           if os.environ['GITHUB_REF_TYPE'] == 'tag' and os.environ['GITHUB_REF_NAME'] != 'v' + plugin.attrib['version']:
               raise SystemExit('Release tag must match the version in the generated .plg')
+          helper = Path(os.environ['RUNNER_TEMP']) / 'intel-pmu'
           for entry in plugin.findall('FILE[@Name]'):
               payload = (entry.findtext('INLINE').strip() + '\n').encode('utf-8')
-              if hashlib.sha256(payload).hexdigest() != entry.findtext('SHA256'):
+              if entry.get('Type') == 'base64':
+                  payload = base64.b64decode(b''.join(payload.split()), validate=True)
+              if hashlib.sha256(payload).hexdigest() != entry.findtext('SHA256') or hashlib.md5(payload).hexdigest() != entry.findtext('MD5'):
                   raise SystemExit('Invalid embedded checksum: ' + entry.attrib['Name'])
+              if entry.get('Name') == '/usr/local/libexec/vgpu-status/intel-pmu':
+                  helper.write_bytes(payload)
+                  helper.chmod(int(entry.attrib['Mode'], 8))
+          if subprocess.run([helper, 'sample', 'invalid']).returncode != 64:
+              raise SystemExit('Embedded sampler is not runnable')
           PY
           (cd dist && sha256sum vgpu-status.plg > vgpu-status.plg.sha256)
       - name: Upload verified package
